@@ -6,6 +6,28 @@ breaking one, and it is bumped whenever the public API changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 versioning follows [Cargo's pre-1.0 semver](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## [0.10.0] — 2026-12-06
+
+**The OCSP request, built and never sent.** Additive.
+
+### Added
+
+- `pki::CertId` and `CertId::to_request`: the RFC 6960 `OCSPRequest` for one
+  certificate, byte-identical to `openssl ocsp -reqout`'s for SHA-1, SHA-256,
+  SHA-384 and SHA-512. `CertId::of` hashes a certificate's issuer with the
+  backend; `CertId::new` takes the four values of OCPP's `OCSPRequestData`.
+  One request, unsigned, no nonce (RFC 9919 §3.1.1); sending it is the
+  caller's. `CertIdError`, `ocsp::MAX_SERIAL_LEN`.
+- `HashAlgorithm::digest_len`.
+- The `revocation` fuzz target also builds requests from arbitrary input.
+
+### Changed
+
+- The relay limitation names both generations and the back end
+  (`pnc`, `GenChallenge`, the site).
+- crates.io keywords: `ev-charging` and `plug-and-charge` replace `ev` and
+  `charging`.
+
 ## [0.9.0] — 2026-11-10
 
 **Revocation status in path validation; ISO 15118-20 timers and Plug & Charge
@@ -743,6 +765,7 @@ charging-profile rule is implemented.
 
 Earlier releases predate this file.
 
+[0.10.0]: https://github.com/hupe1980/iso15118/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/iso15118/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/iso15118/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/iso15118/compare/v0.6.0...v0.7.0

@@ -176,10 +176,10 @@ assert_eq!(SessionStopReq::from_bytes(&bytes)?, req);
 | **Battery view** | `Message::ev_energy_status()` — state of charge, capacity, energy request and departure from either generation, in exact milliwatt-hours |
 | **Plug & Charge** | XMLDSig over EXI fragments, build and verify, the algorithm profile enforced, bound to the session's `GenChallenge` and to the metered reading |
 | **V2G PKI** | `pnc::pki` — allocation-free X.509 reader and RFC 5280 path validation under the Annex F profiles; under -20 only secp521r1 and Ed448 and only Annex B's extensions, plus the Amd 1 rules (1 600-byte bound, validity nested in the issuer's, trust anchors with provenance, cross-certificates) |
-| **Revocation status** | OCSP responses and CRLs verified inside path validation under each generation's rules \[V2G2-873\]\[V2G20-2416\], and the response codes a station answers with |
+| **Revocation status** | OCSP responses and CRLs verified inside path validation under each generation's rules \[V2G2-873\]\[V2G20-2416\], the response codes a station answers with, and the OCSP request to fetch a response with (`CertId::to_request`, byte-identical to OpenSSL's) |
 | **Contract key delivery** | `pnc::envelope` — -2's AES-128-CBC envelope, -20's AES-GCM-256 envelopes (secp521r1, X448) with the check that the key belongs to its certificate, and -20's TPM 2.0 duplication blob for a vehicle with TPM |
 
-**Not included:** fetching revocation status (what you hand in is verified),
+**Not included:** sending the OCSP request (it is built; the response you hand in is verified),
 transport and TLS, and the DIN/TS 70121 message set —
 `session::Connection` carries a caller's own DIN codec over the same framing.
 

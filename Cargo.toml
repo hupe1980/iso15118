@@ -3,7 +3,7 @@ members = ["codegen"]
 resolver = "3"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -13,9 +13,9 @@ authors = ["hupe1980"]
 
 [package]
 name = "iso15118"
-description = "ISO 15118 vehicle-to-grid (V2G) communication — EXI codec, message sets, session engines and Plug & Charge signatures; sans-I/O and no_std-capable, for both EVCC and SECC"
+description = "ISO 15118 vehicle-to-grid (V2G) communication — EXI codec, message sets, session engines, Plug & Charge signatures and the V2G PKI; sans-I/O and no_std-capable, for both EVCC and SECC"
 categories = ["embedded", "encoding", "network-programming", "no-std"]
-keywords = ["iso15118", "v2g", "ev", "charging", "exi"]
+keywords = ["iso15118", "v2g", "ev-charging", "plug-and-charge", "exi"]
 readme = "README.md"
 
 # The package is the crate only: no site, scripts or Java tools. The gitignored

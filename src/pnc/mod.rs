@@ -58,7 +58,8 @@
 //! for only the first. Whether the *key* is one to trust is [`pki`]; the
 //! contract key delivered with a certificate is [`envelope`]. None of them can
 //! establish that the vehicle is plugged into this station rather than into a
-//! relay — the standard gives no way to.
+//! relay — neither generation gives a way to, so no back end can tell either
+//! (Löw et al., *Charge It to My Neighbor*, arXiv 2512.15966).
 
 use alloc::string::String;
 use alloc::vec::Vec;

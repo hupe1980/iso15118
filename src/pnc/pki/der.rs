@@ -1,4 +1,5 @@
-//! Just enough DER to read an ISO 15118 certificate.
+//! Just enough DER to read an ISO 15118 certificate, and to write an OCSP
+//! request.
 //!
 //! This is not a general ASN.1 library and is not trying to be. X.509 is a
 //! large grammar; the part ISO 15118 constrains is small, fixed, and
@@ -9,7 +10,7 @@
 //! Three properties are worth stating, because they are what makes a parser on
 //! this surface safe rather than merely correct:
 //!
-//! * **Nothing is allocated.** Every value is a subslice of the caller's
+//! * **Nothing is allocated when reading.** Every value is a subslice of the caller's
 //!   buffer. A certificate arrives before anything is authenticated and is
 //!   bounded at 800 bytes by the schema \[V2G2-010\], but a parser that
 //!   allocates per field turns a bounded input into an unbounded one anyway.
@@ -256,6 +257,26 @@ fn read_length(input: &[u8]) -> Result<(usize, &[u8]), DerError> {
     Ok((len, rest))
 }
 
+/// One DER value, `tag ‖ length ‖ contents`, with the length in its one
+/// canonical form — the inverse of [`read_length`].
+pub(crate) fn tlv(tag: u8, contents: &[u8]) -> alloc::vec::Vec<u8> {
+    let len = contents.len().to_be_bytes();
+    let octets = &len[len.iter().position(|&b| b != 0).unwrap_or(len.len())..];
+    let mut out = alloc::vec::Vec::with_capacity(2 + octets.len() + contents.len());
+    out.push(tag);
+    match octets {
+        [] => out.push(0),
+        [short] if *short < 0x80 => out.push(*short),
+        long => {
+            // At most size_of::<usize>() octets, so the count fits in seven bits.
+            out.push(0x80 | u8::try_from(long.len()).unwrap_or(0x7F));
+            out.extend_from_slice(long);
+        }
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
 impl core::fmt::Display for DerError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -328,6 +349,21 @@ mod tests {
     #[test]
     fn a_truncated_value_is_refused() {
         assert_eq!(Der::new(&[0x04, 0x05, 1, 2]).any(), Err(DerError::Truncated));
+    }
+
+    /// What is written reads back, at every boundary between length forms —
+    /// and the reader is the strict one, so a non-canonical length would fail.
+    #[test]
+    fn a_written_value_reads_back_at_every_length_form() {
+        for len in [0, 1, 0x7F, 0x80, 0xFF, 0x100, 0xFFFF, 0x1_0000] {
+            let contents = alloc::vec![0xA5; len];
+            let encoded = tlv(tag::OCTET_STRING, &contents);
+            let mut d = Der::new(&encoded);
+            assert_eq!(d.expect(tag::OCTET_STRING).unwrap(), contents.as_slice(), "len {len}");
+            assert!(d.finish().is_ok());
+        }
+        assert_eq!(tlv(tag::NULL, &[]), [0x05, 0x00]);
+        assert_eq!(tlv(tag::OCTET_STRING, &[0; 0x80])[..3], [0x04, 0x81, 0x80]);
     }
 
     #[test]

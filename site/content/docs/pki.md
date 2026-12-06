@@ -188,8 +188,32 @@ evidence, or evidence rejected.
   \[V2G20-1021\]).
 - **CRL:** the issuer's own, `cRLSign`, current, v2, non-critical `CRLNumber`,
   not indirect or delta, no serial listed twice.
-- **Yours:** fetching, caching (refresh weekly, \[V2G2-649\]), and the
-  responder certificate's own status.
+- **Yours:** sending the request, caching (refresh weekly, \[V2G2-649\]), and
+  the responder certificate's own status.
+
+### Asking a responder
+
+`CertId` names a certificate the way a response does; `to_request` gives the
+RFC 6960 `OCSPRequest` to POST (`Content-Type: application/ocsp-request`) to
+the responder in the certificate's AIA or in OCPP's `OCSPRequestData`.
+
+```rust,ignore
+use iso15118::pnc::pki::{CertId, Certificate, HashAlgorithm};
+
+// From the chain you hold — a station refreshing what it staples, or a -20
+// station asking about the vehicle's chain (ISO 15118-20 §7.7).
+let id = CertId::of(&Certificate::parse(leaf)?, &Certificate::parse(issuer)?,
+                    HashAlgorithm::Sha256, &backend)?;
+// Or from OCPP's GetCertificateStatus, hex-decoded.
+let id = CertId::new(HashAlgorithm::Sha256, &name_hash, &key_hash, &serial)?;
+let request: Vec<u8> = id.to_request();
+```
+
+One certificate per request, unsigned, no nonce (RFC 9919 §3.1.1): a nonced
+response cannot be cached and stapled, and freshness is the response's
+`thisUpdate`/`nextUpdate`, which `validate` bounds. Prefer SHA-256; RFC 9919
+keeps SHA-1 only for older responders. OCPP's `responderURL` comes from the
+station: POST only to responders you allow-list or find in the issuer's AIA.
 
 ## Evidence
 
@@ -202,6 +226,8 @@ evidence, or evidence rejected.
 - OCSP responses and CRLs are minted by OpenSSL as responder and CA
   (`scripts/make-test-pki.sh revocation`); each rule above is a test in
   `tests/revocation.rs`.
+- OCSP requests are byte-identical to `openssl ocsp -reqout`'s for SHA-1,
+  SHA-256, SHA-384 and SHA-512, from certificates and from hashes.
 - x509-limbo's 22 CRL cases reach limbo's verdict.
 - A fuzz target checks that no chain is accepted with a certificate revoked,
   evidence rejected, or a required status missing.

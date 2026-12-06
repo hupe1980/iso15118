@@ -17,11 +17,14 @@
 //! * a chain accepted under a public V2G root has every standing the rules
 //!   require shown good — -2 the Sub-CAs, -20 every certificate — whatever the
 //!   evidence says;
-//! * no accepted chain reports a certificate revoked or evidence rejected.
+//! * no accepted chain reports a certificate revoked or evidence rejected;
+//! * the same bytes, taken as OCPP's `OCSPRequestData`, either build a `CertId`
+//!   or are refused; one built writes a single DER `SEQUENCE` under 200 bytes,
+//!   and building it again from its own values gives the same `CertId`.
 #![no_main]
 
 use iso15118::pnc::pki::{
-    self, Crl, Evidence, HashAlgorithm, Hasher, OcspResponse, Policy, Profile, Standing,
+    self, CertId, Crl, Evidence, HashAlgorithm, Hasher, OcspResponse, Policy, Profile, Standing,
     TrustAnchor, TrustAnchors, Unknown, VerifyWith,
 };
 use iso15118::pnc::{PncError, Suite};
@@ -49,8 +52,28 @@ impl Hasher for AcceptAll {
     }
 }
 
+/// `data` as hash algorithm, two hashes and a serial.
+fn cert_id(selector: u8, data: &[u8]) -> Option<CertId> {
+    let hash = [HashAlgorithm::Sha1, HashAlgorithm::Sha256, HashAlgorithm::Sha384, HashAlgorithm::Sha512]
+        [usize::from(selector >> 1) % 4];
+    let len = hash.digest_len();
+    let (name, rest) = data.split_at_checked(len)?;
+    let (key, serial) = rest.split_at_checked(len)?;
+    let id = CertId::new(hash, name, key, serial).ok()?;
+    let request = id.to_request();
+    assert!(request.len() < 200, "{} bytes", request.len());
+    assert_eq!(request[0], 0x30);
+    let header = if request[1] < 0x80 { 2 } else { 2 + usize::from(request[1] & 0x7F) };
+    let declared = if request[1] < 0x80 { usize::from(request[1]) } else { usize::from(request[2]) };
+    assert_eq!(header + declared, request.len(), "one value, nothing after it");
+    let again = CertId::new(hash, id.issuer_name_hash(), id.issuer_key_hash(), id.serial());
+    assert_eq!(again.as_ref(), Ok(&id), "normalising a serial twice changes nothing");
+    Some(id)
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, der)) = data.split_first() else { return };
+    let _ = cert_id(selector, der);
     let one = [der];
     let evidence =
         if selector & 1 == 0 { Evidence::ocsp(&one) } else { Evidence::crls(&one) };

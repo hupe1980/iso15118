@@ -13,8 +13,9 @@
 #![cfg(all(feature = "pnc-rustcrypto", feature = "std", feature = "iso2", feature = "iso20"))]
 
 use iso15118::pnc::pki::{
-    self, ChainError, Environment, Evidence, EvidenceError, HashAlgorithm, Hasher, Policy, Profile,
-    Reason, Source, Standing, TrustAnchor, TrustAnchors, Unknown, Validated, VerifyWith,
+    self, CertId, CertIdError, Certificate, ChainError, Environment, Evidence, EvidenceError,
+    HashAlgorithm, Hasher, Policy, Profile, Reason, Source, Standing, TrustAnchor, TrustAnchors,
+    Unknown, Validated, VerifyWith,
 };
 use iso15118::pnc::rustcrypto::Backend;
 use iso15118::pnc::{PncError, Suite};
@@ -455,4 +456,112 @@ fn the_path_reported_is_the_path_walked() {
     assert_eq!(v.intermediates.len(), 2);
     assert_eq!(v.standing.len(), 3);
     assert_eq!(v.environment, Public);
+}
+
+// --- OCSP requests: what the caller sends, byte for byte what OpenSSL sends --
+
+/// Issuer, certificate, hash, and the request `openssl ocsp -reqout` wrote.
+const REQUESTS: [(&str, &str, HashAlgorithm, &str); 4] = [
+    ("r2/sub1", "r2/sub2", HashAlgorithm::Sha1, "r2/request-sub2-sha1"),
+    ("r2/sub1", "r2/sub2", HashAlgorithm::Sha256, "r2/request-sub2-sha256"),
+    ("r20/sub2", "r20/secc", HashAlgorithm::Sha384, "r20/request-secc-sha384"),
+    ("r20/sub2", "r20/secc", HashAlgorithm::Sha512, "r20/request-secc-sha512"),
+];
+
+/// RFC 6960 §4.1.1: a request built from the certificates is OpenSSL's,
+/// for every hash a `CertID` may use.
+#[test]
+fn a_request_from_the_certificates_is_openssls() {
+    for (issuer, cert, hash, openssl) in REQUESTS {
+        let (issuer, cert) = (der(issuer), der(cert));
+        let (issuer, cert) =
+            (Certificate::parse(&issuer).unwrap(), Certificate::parse(&cert).unwrap());
+        let id = CertId::of(&cert, &issuer, hash, &Backend).unwrap();
+        assert_eq!(id.to_request(), der(openssl), "{openssl}");
+    }
+}
+
+/// The same request from the four values OCPP's `OCSPRequestData` carries,
+/// the serial as the unsigned number OCPP's hex denotes.
+#[test]
+fn a_request_from_ocpps_hash_data_is_openssls() {
+    for (issuer, cert, hash, openssl) in REQUESTS {
+        let (issuer, cert) = (der(issuer), der(cert));
+        let (issuer, cert) =
+            (Certificate::parse(&issuer).unwrap(), Certificate::parse(&cert).unwrap());
+        let of = CertId::of(&cert, &issuer, hash, &Backend).unwrap();
+        let id =
+            CertId::new(hash, of.issuer_name_hash(), of.issuer_key_hash(), of.serial()).unwrap();
+        assert_eq!(id, of);
+        assert_eq!(id.to_request(), der(openssl), "{openssl}");
+    }
+}
+
+/// A serial whose top bit is set needs a sign octet to stay positive; one
+/// with leading zeros has them dropped. OpenSSL's `-serial 0x80` is the check.
+#[test]
+fn a_serial_is_written_as_the_positive_integer_it_denotes() {
+    let sub1 = der("r2/sub1");
+    let sub1 = Certificate::parse(&sub1).unwrap();
+    let name = Backend.hash(HashAlgorithm::Sha256, sub1.subject.encoded).unwrap();
+    let key = Backend.hash(HashAlgorithm::Sha256, sub1.public_key).unwrap();
+    let expected = der("r2/request-serial80-sha256");
+    for serial in [&[0x80][..], &[0x00, 0x80], &[0x00, 0x00, 0x80]] {
+        let id = CertId::new(HashAlgorithm::Sha256, &name, &key, serial).unwrap();
+        assert_eq!(id.serial(), [0x00, 0x80]);
+        assert_eq!(id.to_request(), expected);
+    }
+}
+
+/// RFC 5280 §4.1.2.2: a serial is positive and at most 20 octets; a hash is
+/// its algorithm's length.
+#[test]
+fn a_cert_id_with_impossible_values_is_refused() {
+    let h = [0u8; 32];
+    let sha256 = HashAlgorithm::Sha256;
+    assert_eq!(
+        CertId::new(sha256, &h[..20], &h, &[1]),
+        Err(CertIdError::HashLength { expected: 32, found: 20 })
+    );
+    assert_eq!(
+        CertId::new(sha256, &h, &[0; 48], &[1]),
+        Err(CertIdError::HashLength { expected: 32, found: 48 })
+    );
+    assert_eq!(CertId::new(sha256, &h, &h, &[]), Err(CertIdError::Serial));
+    assert_eq!(CertId::new(sha256, &h, &h, &[0, 0]), Err(CertIdError::Serial));
+    assert_eq!(CertId::new(sha256, &h, &h, &[1; 21]), Err(CertIdError::Serial));
+    // Twenty octets with the top bit set: twenty-one with the sign octet.
+    let longest = CertId::new(HashAlgorithm::Sha512, &[0; 64], &[0; 64], &[0xFF; 20]).unwrap();
+    assert_eq!(longest.serial().len(), 21);
+    assert!(longest.to_request().len() < 200);
+}
+
+/// A `CertID` names the issuer it was hashed from, so building one for the
+/// wrong issuer is refused rather than sent to a responder that answers
+/// "unknown".
+#[test]
+fn a_cert_id_for_the_wrong_issuer_is_refused() {
+    let (sub2, root) = (der("r2/sub2"), der("r2/root"));
+    let (sub2, root) = (Certificate::parse(&sub2).unwrap(), Certificate::parse(&root).unwrap());
+    assert_eq!(
+        CertId::of(&sub2, &root, HashAlgorithm::Sha256, &Backend),
+        Err(CertIdError::NotIssuer)
+    );
+}
+
+#[test]
+fn a_cert_id_the_backend_cannot_hash_is_refused() {
+    struct OnlySha256;
+    impl Hasher for OnlySha256 {
+        fn hash(&self, alg: HashAlgorithm, data: &[u8]) -> Option<Vec<u8>> {
+            (alg == HashAlgorithm::Sha256).then(|| Backend.hash(alg, data)).flatten()
+        }
+    }
+    let (sub2, sub1) = (der("r2/sub2"), der("r2/sub1"));
+    let (sub2, sub1) = (Certificate::parse(&sub2).unwrap(), Certificate::parse(&sub1).unwrap());
+    assert!(CertId::of(&sub2, &sub1, HashAlgorithm::Sha256, &OnlySha256).is_ok());
+    assert_eq!(
+        CertId::of(&sub2, &sub1, HashAlgorithm::Sha1, &OnlySha256),
+        Err(CertIdError::UnsupportedHash)
+    );
 }

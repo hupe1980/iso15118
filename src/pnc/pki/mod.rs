@@ -41,7 +41,8 @@
 //! # Revocation
 //!
 //! [`validate`] takes the OCSP responses and CRLs the caller holds
-//! ([`Evidence`]) and verifies them. Nothing is fetched.
+//! ([`Evidence`]) and verifies them. Nothing is fetched: [`CertId::to_request`]
+//! builds the OCSP request, and sending it is the caller's.
 //!
 //!
 //! | Chain | Rules | Must be shown good | Source |
@@ -113,14 +114,15 @@ pub use chain::{
 };
 pub use crl::Crl;
 pub use der::DerError;
-pub use ocsp::OcspResponse;
+pub use ocsp::{CertId, CertIdError, OcspResponse};
 pub use status::{EvidenceError, Reason, Source, Standing, Unknown};
 
 use crate::pnc::{PncError, Suite};
 
 /// A digest named by an OCSP `CertID` or `ResponderID`.
 ///
-/// SHA-1 is used only to find a response, never to verify one.
+/// SHA-1 only ever names a certificate, in a request or a response; it never
+/// verifies anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -133,6 +135,19 @@ pub enum HashAlgorithm {
     Sha384,
     /// SHA-512.
     Sha512,
+}
+
+impl HashAlgorithm {
+    /// The digest's length in bytes: 20, 32, 48 or 64.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
 }
 
 /// Computes the digests revocation evidence names certificates by.

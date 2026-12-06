@@ -23,8 +23,9 @@
 //! That the vehicle is plugged into *this* station. The challenge is the only
 //! thing the vehicle signs — no station identity, no timestamp — so a relay
 //! between a victim's vehicle and a distant charger passes every check the
-//! protocol defines. That is a gap in the standard rather than in an
-//! implementation.
+//! protocol defines, in both generations and at the back end alike (Löw et
+//! al., *Charge It to My Neighbor*, arXiv 2512.15966). That is a gap in the
+//! standard rather than in an implementation.
 
 use core::fmt;
 

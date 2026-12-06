@@ -1,0 +1,16 @@
+{#- llms.txt (llmstxt.org): what an answer engine needs to cite this site, built
+    from the pages' own titles and descriptions so it cannot drift from them.
+    Rendered through the feed hook, like search-index.json. -#}
+{%- set docs = get_section(path="docs/_index.md") -%}
+# {{ config.title }}
+
+> {{ config.description }}
+
+Rust crate: https://crates.io/crates/iso15118 · API: https://docs.rs/iso15118 · Source: {{ config.extra.repo }}
+
+## Docs
+
+- [{{ docs.title }}]({{ docs.permalink | safe }}): {{ docs.description | default(value="") }}
+{%- for p in docs.pages %}
+- [{{ p.title }}]({{ p.permalink | safe }}): {{ p.description | default(value="") }}
+{%- endfor %}

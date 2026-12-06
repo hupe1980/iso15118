@@ -18,7 +18,7 @@ minify_html = true
 # which is the one hook it offers for emitting a generated file that is not a
 # page. Ours emits the search index — see templates/search-index.json.
 generate_feeds = true
-feed_filenames = ["search-index.json"]
+feed_filenames = ["search-index.json", "llms.txt"]
 
 # Our own search index is built by templates/search_index.json — a few kilobytes
 # of title, description and stripped body per page, filtered client-side. Zola's

@@ -403,6 +403,14 @@ rv_ocsp() {
         -no_nonce -respout "$DEST/$out.der" > /dev/null 2>&1 || true
     [ -s "$DEST/$out.der" ] || { echo "openssl ocsp failed for $out" >&2; exit 1; }
 }
+# rv_request out issuer digest cert|0xSERIAL: the OCSPRequest OpenSSL writes,
+# which `CertId::to_request` must equal byte for byte.
+rv_request() {
+    case "$4" in 0x*) what="-serial $4" ;; *) what="-cert $4.pem" ;; esac
+    # shellcheck disable=SC2086 # $what is two words by design
+    openssl ocsp -issuer "$2.pem" -"$3" $what -no_nonce -reqout "$DEST/$1.der" > /dev/null 2>&1
+    [ -s "$DEST/$1.der" ] || { echo "openssl ocsp failed for $1" >&2; exit 1; }
+}
 # rv_crl out ca next_update [with-number]
 rv_crl() {
     out=$1 ca=$2 next=$3 numbered=${4:-yes}
@@ -447,6 +455,9 @@ rv_ocsp sub2-unknown sub1 sub2 ocsp-sub1 sub1-unknown 7
 rv_ocsp sub2-rogue sub1 sub2 rogue-sub1 sub1 7
 rv_ocsp sub2-29days sub1 sub2 ocsp-sub1 sub1 29
 rv_ocsp sub2-28days sub1 sub2 ocsp-sub1 sub1 28
+rv_request request-sub2-sha1 sub1 sha1 sub2
+rv_request request-sub2-sha256 sub1 sha256 sub2
+rv_request request-serial80-sha256 sub1 sha256 0x80
 # CRLs from Sub-CA 2 (about the leaves) and Sub-CA 1 (about Sub-CA 2).
 rv_crl crl-sub2-empty sub2 "$CRL_UNTIL"
 rv_revoke sub2 contract keyCompromise
@@ -475,6 +486,8 @@ rv_ocsp sub2-good sub1 sub2 sub1 sub1 7
 rv_ocsp secc-good sub2 secc ocsp-sub2 sub2 7
 rv_ocsp secc-revoked sub2 secc ocsp-sub2 sub2-revoked 7
 rv_ocsp secc-8days sub2 secc ocsp-sub2 sub2 8
+rv_request request-secc-sha384 sub2 sha384 secc
+rv_request request-secc-sha512 sub2 sha512 secc
 for n in root sub1 sub2 secc ocsp-sub2; do
     openssl x509 -in "$n.pem" -outform DER -out "$DEST/$n.der"
 done

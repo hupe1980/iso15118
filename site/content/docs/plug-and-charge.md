@@ -152,8 +152,9 @@ XMLDSig wants rather than DER, and refuses a suite the key is not on.
 - **That the key is trusted.** Chain validation is `pnc::pki`, a separate call —
   see [Certificates](@/docs/pki.md), which also checks the OCSP responses and
   CRLs handed in (it fetches none).
-- **That the car is plugged in here.** The vehicle signs the station's challenge
-  and nothing else, so a relay between a victim's vehicle and a distant station
-  passes every check the protocol defines
+- **That the car is plugged in here.** In both generations the vehicle signs the
+  station's challenge and nothing else, so a relay between a victim's vehicle and
+  a distant station passes every check the protocol defines, a back end's
+  included
   ([arXiv 2512.15966](https://arxiv.org/abs/2512.15966)). That is a gap in the
   standard.
