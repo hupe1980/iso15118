@@ -43,8 +43,8 @@ use super::envelope::{Aes256Gcm, KeyAgreement};
 use super::pki::{HashAlgorithm, Hasher, VerifyWith};
 use super::{Hash, PncError, Sign, Suite, Verify};
 
-/// SHA-256 and SHA-512 from `sha2`; SHAKE256 (64 bytes) from `sha3` with
-/// `pnc-rustcrypto-ed448`.
+/// SHA-256 and SHA-512 from `sha2`; SHAKE256 (64 bytes) from `ed448-goldilocks` with
+/// `pnc-rustcrypto-ed448` \[V2G20-2318\].
 ///
 /// A unit struct because a hash has no state and no key: one value serves the
 /// whole process.

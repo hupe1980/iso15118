@@ -3,7 +3,7 @@ members = ["codegen"]
 resolver = "3"
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ authors = ["hupe1980"]
 
 [package]
 name = "iso15118"
-description = "ISO 15118 vehicle-to-grid (V2G) communication — EXI codec, message sets, session engines, Plug & Charge signatures and the V2G PKI; sans-I/O and no_std-capable, for both EVCC and SECC"
+description = "ISO 15118 and DIN SPEC 70121 vehicle-to-grid (V2G) communication — EXI codec, message sets, session engines, Plug & Charge signatures and the V2G PKI; sans-I/O and no_std-capable, for both EVCC and SECC"
 categories = ["embedded", "encoding", "network-programming", "no-std"]
 keywords = ["iso15118", "v2g", "ev-charging", "plug-and-charge", "exi"]
 readme = "README.md"
@@ -28,6 +28,7 @@ exclude = [
   "/.specify",
   "/concepts",
   "/deny.toml",
+  "/FEEDBACK_*.md",
   "/scripts",
   "/site",
   "/specs",
@@ -68,6 +69,9 @@ iso20-acdp = ["iso20-common"]
 # AC messages as the DER schema extends them, independent of `iso20-ac`.
 iso20-ac-der-iec = ["iso20-common"]
 iso20-ac-der-sae = ["iso20-common"]
+# DIN SPEC 70121, the DC-only predecessor deployed stations still offer as a
+# fallback. Off by default: DIN runs without TLS and authenticates nothing.
+din = []
 
 # --- link & discovery --------------------------------------------------------
 sdp = []
@@ -118,7 +122,8 @@ p256 = { version = "0.14", default-features = false, features = [
   "ecdsa",
   "ecdh",
 ], optional = true }
-p521 = { version = "0.14", default-features = false, features = [
+# 0.14.1: RUSTSEC-2026-0662 (key leak through the digest/prehash signing APIs).
+p521 = { version = "0.14.1", default-features = false, features = [
   "ecdsa",
   "ecdh",
 ], optional = true }

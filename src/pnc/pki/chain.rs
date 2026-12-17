@@ -186,10 +186,11 @@ pub enum ChainError {
         /// its issuer.
         index: usize,
     },
-    /// Under [`Rules::Iso20`], a certificate on an algorithm ISO 15118-20 does
-    /// not have (secp256r1, or secp521r1 signed other than with
-    /// `ecdsa-with-SHA512`), or one [`Policy::algorithms`] disables
-    /// (Annex B, \[V2G20-2320\], \[V2G20-2322\]).
+    /// A certificate on an algorithm the rules do not have: under
+    /// [`Rules::Iso2`] anything but secp256r1 signed with `ecdsa-with-SHA256`
+    /// \[V2G2-006\]; under [`Rules::Iso20`] secp256r1, secp521r1 signed other
+    /// than with `ecdsa-with-SHA512`, or an algorithm [`Policy::algorithms`]
+    /// disables (Annex B, \[V2G20-2320\], \[V2G20-2322\]).
     AlgorithmNotAllowed {
         /// Position in the path, leaf first.
         index: usize,
@@ -251,7 +252,7 @@ pub fn validate<'a>(
     let parsed = parse_all(chain)?;
     let (leaf, intermediates) = parsed.split_first().ok_or(ChainError::Empty)?;
 
-    policy.profile.check_leaf(leaf)?;
+    policy.profile.check_leaf(leaf, policy.rules)?;
 
     // Every certificate in one Annex F cluster is on one curve. Checking it
     // here rather than per-signature makes "the chain changed curve halfway" a
@@ -259,12 +260,19 @@ pub fn validate<'a>(
     if parsed.iter().any(|c| c.curve != leaf.curve) {
         return Err(ChainError::MixedCurves);
     }
+    for (index, cert) in parsed.iter().enumerate() {
+        let suite = cert.curve.suite();
+        let allowed = match policy.rules {
+            // ECDSA over secp256r1 with SHA-256, and nothing else \[V2G2-006\].
+            Rules::Iso2 => suite == crate::pnc::Suite::EcdsaSha256,
+            Rules::Iso20 => policy.algorithms.allows(suite),
+        };
+        if !allowed || cert.signature_algorithm != suite {
+            return Err(ChainError::AlgorithmNotAllowed { index });
+        }
+    }
     if policy.rules == Rules::Iso20 {
         for (index, cert) in parsed.iter().enumerate() {
-            let suite = cert.curve.suite();
-            if !policy.algorithms.allows(suite) || cert.signature_algorithm != suite {
-                return Err(ChainError::AlgorithmNotAllowed { index });
-            }
             if !cert.annex_b_extensions_only {
                 return Err(ChainError::Certificate {
                     index,

@@ -136,7 +136,9 @@ pub fn dh_public_key(curve: Curve, ephemeral_public_key: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Opens an encrypted contract private key (EVCC side), returning the key.
+/// Opens an encrypted contract private key (EVCC side), returning the key:
+/// `SECP521_EncryptedPrivateKey` \[V2G20-2505\] or `X448_EncryptedPrivateKey`
+/// \[V2G20-2508\], by AES-GCM-256 under the ECDHE session key.
 ///
 /// * `field` — `SECP521_EncryptedPrivateKey` or `X448_EncryptedPrivateKey`.
 /// * `dh_public_key` — the SA's `DHPublicKey`.
@@ -224,6 +226,8 @@ pub fn seal(
 mod tests {
     use super::*;
 
+    /// \[V2G20-2492\]: 18 bytes of PCID, then the SKI as 16 uppercase
+    /// hexadecimal digits.
     #[test]
     fn the_aad_is_pcid_then_uppercase_hex_ski() {
         let a =
@@ -234,6 +238,8 @@ mod tests {
         assert!(aad("WMIV1234567890ABC1", &[0; 20]).is_err());
     }
 
+    /// \[V2G20-2531\], \[V2G20-2532\]: secp521r1 keys are the whole
+    /// uncompressed point, X448 keys the 448 bits behind one zero byte.
     #[test]
     fn dh_public_keys_have_one_encoding_per_curve() {
         assert!(peer_key(Curve::Secp521r1, &[0x04; 133]).is_ok());
@@ -241,7 +247,7 @@ mod tests {
         assert!(peer_key(Curve::Secp521r1, &[0x04; 132]).is_err());
         let mut x = [0x11u8; 57];
         x[0] = 0;
-        assert_eq!(peer_key(Curve::X448, &x).unwrap().len(), 56);
+        assert_eq!(peer_key(Curve::X448, &x).unwrap(), &x[1..]);
         x[0] = 1;
         assert!(peer_key(Curve::X448, &x).is_err());
     }

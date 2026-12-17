@@ -468,6 +468,7 @@ mod tests {
         }
     }
 
+    /// \[V2G2-279\]: `Value * 10 ^ Multiplier`.
     #[test]
     fn a_multiplier_is_a_power_of_ten_not_decoration() {
         // The whole point of `PhysicalValueType`: 1100 with multiplier 1 is
@@ -480,6 +481,7 @@ mod tests {
         assert_eq!(power_mw(&watts(-1, 5)).unwrap(), 500);
     }
 
+    /// \[V2G2-832\]: Table 68 makes both powers watts.
     #[test]
     fn a_power_that_is_not_a_power_is_refused() {
         let amps = PhysicalValue { multiplier: 0, unit: UnitSymbol::A, value: 32 };
@@ -489,6 +491,7 @@ mod tests {
         assert_eq!(power_mw(&watts(0, 32)).unwrap(), 32_000);
     }
 
+    /// \[V2G2-279\]: the multiplier's range is `-3..=3`.
     #[test]
     fn a_multiplier_outside_the_facet_is_refused_not_saturated() {
         for bad in [-4i8, 4, i8::MIN, i8::MAX] {
@@ -549,6 +552,8 @@ mod tests {
         assert_eq!(pmax_at(&tuple, u32::MAX).unwrap(), Some(11_000_000));
     }
 
+    /// \[V2G2-305\]: past the coverage the vehicle owes a new schedule, not a
+    /// smaller profile.
     #[test]
     fn nothing_is_exceeded_where_the_schedule_says_nothing() {
         // The profile's last entry runs on indefinitely \[V2G2-291\] and the
@@ -663,6 +668,41 @@ mod tests {
         assert_eq!(
             err,
             ProfileError::ExceedsPMax { at: 100, requested: 5_000_000, permitted: 1_000_000 }
+        );
+    }
+
+    /// \[V2G2-328\]: a schedule's `start` is seconds from when it was issued,
+    /// so one that starts later states nothing before it.
+    #[test]
+    fn a_schedule_start_is_seconds_from_now() {
+        let tuple = schedule(1, &[(60, Some(60), watts(0, 1000))]);
+        assert_eq!(pmax_at(&tuple, 59).unwrap(), None);
+        assert_eq!(pmax_at(&tuple, 60).unwrap(), Some(1_000_000));
+        assert_eq!(coverage(&tuple), Some(120));
+        // A profile drawing more before the schedule starts exceeds nothing.
+        assert!(
+            check_profile(&tuple, &profile(&[(0, watts(1, 5000)), (60, watts(0, 1000))])).is_ok()
+        );
+    }
+
+    /// \[V2G2-289\]: an entry is active from its own start, and
+    /// \[V2G2-290\]: inactive from the next entry's start.
+    #[test]
+    fn a_profile_entry_runs_from_its_start_to_the_next_one() {
+        let tuple = schedule(1, &[(0, None, watts(1, 1000)), (300, Some(300), watts(0, 2000))]);
+        // Stepping down exactly at 300 fits: the first entry is over by then.
+        assert!(
+            check_profile(&tuple, &profile(&[(0, watts(1, 1000)), (300, watts(0, 2000))])).is_ok()
+        );
+        // One second later does not: the first entry is still active at 300.
+        assert_eq!(
+            check_profile(&tuple, &profile(&[(0, watts(1, 1000)), (301, watts(0, 2000))])),
+            Err(ProfileError::ExceedsPMax { at: 300, requested: 10_000_000, permitted: 2_000_000 })
+        );
+        // An entry that starts at 100 is not active before 100.
+        let late = schedule(1, &[(0, None, watts(0, 1000)), (100, Some(100), watts(1, 1000))]);
+        assert!(
+            check_profile(&late, &profile(&[(0, watts(0, 1000)), (100, watts(1, 1000))])).is_ok()
         );
     }
 }

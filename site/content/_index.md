@@ -1,6 +1,6 @@
 +++
 title = "iso15118"
-description = "ISO 15118 vehicle-to-grid communication in pure Rust. Sans-I/O, no_std-capable EXI codec, message sets, session engines and Plug & Charge signatures for both EVCC and SECC."
+description = "ISO 15118 and DIN SPEC 70121 vehicle-to-grid communication in pure Rust. Sans-I/O, no_std-capable EXI codec, message sets, session engines and Plug & Charge signatures for both EVCC and SECC."
 template = "index.html"
 +++
 

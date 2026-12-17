@@ -40,15 +40,20 @@ The graph branches on the facts the protocol branches on: the **payment option**
 transfer mode** (DC adds cable check, pre-charge and welding detection), and in
 ISO 15118-20 the **selected service**.
 
-## Requests only
+## Requests, and two response fields
 
-The graph is a function of requests. Where ISO 15118-2's state chart branches on
-response *content*, the graph allows the union:
+The graph is a function of requests, plus the two response fields ISO 15118-2's
+state chart branches on. The drivers read them; driving
+`session::iso2::Sequencer` directly, call `Flow::responded(&response)` — or the
+sequencer's own methods:
 
-| Phase | Allows | The branch lives in |
+| Response field | Next request | Method |
 |---|---|---|
-| `ChargeParameters`, `CableCheck`, `PreCharge`, `Authorized`, `WeldingDetection` | a repeat, or moving on | `EVSEProcessing` \[V2G2-688\], \[V2G2-573\] |
-| `Charging` (AC) | `ChargingStatusReq`, `MeteringReceiptReq`, `PowerDeliveryReq` | `ReceiptRequired` \[V2G2-575\], \[V2G2-577\] |
+| `EVSEProcessing = Ongoing` (`AuthorizationRes`, `ChargeParameterDiscoveryRes`, `CableCheckRes`) | the same request again \[V2G2-688\]; `Finished` opens the way on \[V2G2-573\] | `processing_ongoing` |
+| `ReceiptRequired = true` (`ChargingStatusRes`, `CurrentDemandRes`, contract sessions) | `MeteringReceiptReq` \[V2G2-577\]; without it, no receipt \[V2G2-575\] | `receipt_required` |
+
+`SessionStopReq` stays open throughout. After `PowerDeliveryReq(Renegotiate)`
+the next request is `ChargeParameterDiscoveryReq` \[V2G2-813\].
 
 Everything a request decides is enforced: the payment option, the energy transfer
 mode, the selected service, `ChargeProgress`, `ChargingSession`.
@@ -116,8 +121,11 @@ ISO 15118-20 mandates TLS, so its graph has nothing to condition.
 
 ### A `FAILED_*` response ends the session
 
-After a failure the peer may send `SessionStopReq` and nothing else. Both
-drivers enter that state on their own; `Message::outcome()` classifies every
+In ISO 15118-2 the peer may send `SessionStopReq` after a failure and nothing
+else. In ISO 15118-20 both sides end the communication there and then
+\[V2G20-2220\], \[V2G20-2222\]: the station closes once the answer is queued
+and the vehicle on receiving it, both with `Close::Failed`. Both drivers do this
+on their own; `Message::outcome()` classifies every
 response code from the schemas' own `OK_`/`WARNING_`/`FAILED_` prefixes. (A peer
 that keeps walking the flow after a refusal is
 [`GHSA-9vv5-67cv-9crq`](https://github.com/EVerest/EVerest/security/advisories/GHSA-9vv5-67cv-9crq)

@@ -1,6 +1,6 @@
 +++
 title = "Verification"
-description = "How iso15118 is verified: 3760 real captured messages replayed byte for byte, 395 grammars and 166 messages differed against the EXI reference implementation, layouts pinned, twelve fuzz targets, live sessions against Josev and EVerest, and every spec citation checked against the text."
+description = "How iso15118 is verified: 3958 real captured messages replayed byte for byte, 476 grammars and 201 messages differed against the EXI reference implementation, layouts pinned, twelve fuzz targets, live sessions against Josev and EVerest, and every spec citation checked against the text."
 weight = 100
 +++
 
@@ -15,20 +15,20 @@ session whether the field can *read* it, a live peer whether a session
 | **Property tests** | `decode(encode(m)) == m` and bit reader/writer duality — self-consistency only. |
 | **Layout pins** | Every SLAC message encoded with a distinct byte per field and asserted verbatim: field order, offsets, widths, reserved gaps. |
 | **Golden vectors** | Real ISO 15118-20 frames from an independent C++ implementation, re-encoded byte for byte. |
-| **Differential grammars** | Every derived state and production compared against `exificient`, the EXI reference implementation, for all **395** element grammars — both generations and Amd 1's `AC_DER` sets. |
-| **Differential messages** | A schema-valid instance of every message type, encoded by the reference implementation as a document **and** as a fragment, re-encoded byte for byte. **166 × 2.** |
-| **Requirement register** | Every `[V2G2-nnn]` cited anywhere in the repository checked against the text of ISO 15118-2:2014 itself — **110** cited, against the standard's **852** — and every `[V2G20-nnnn]` against ISO 15118-20:2022 and its Amd 1:2026. `scripts/requirement-coverage.sh`: 56 implemented and tested, 45 implemented only, 4 cited only by tests, 5 only in documentation. |
-| **Differential certificates** | Chains, Ed448 chains and the -2 contract-key envelope minted by **OpenSSL**; -20 envelopes (secp521r1, X448) and Ed448 and SHAKE256 vectors by `cryptography` (OpenSSL-backed), opened here and sealed here to the same bytes (`scripts/make-test-pki.sh`); the TPM 2.0 contract-key blob imported by **`swtpm`**, whose signature verifies (`scripts/verify-tpm-import.sh`); all ten OEM provisioning leaves of **Hubject's published test PKI** validate to its real V2G Root under -2's rules (`tests/pki_pool.rs`). |
-| **Captured sessions** | **3 760** messages from sixteen captures — dSPACE DS5366 hardware against **Josev** and **RiseV2G** — re-encoded byte for byte: ISO 15118-2 AC and DC, pause, renegotiation, sales tariff, multi-EVSE SLAC, ISO 15118-20 AC bidirectional and DC over TLS 1.3 and mutual TLS, four Plug & Charge sessions whose signatures verify, and a DIN session declined by name. |
+| **Differential grammars** | Every derived state and production compared against `exificient`, the EXI reference implementation, for all **476** element grammars — both generations, Amd 1's `AC_DER` sets and DIN SPEC 70121. |
+| **Differential messages** | A schema-valid instance of every message type, encoded by the reference implementation as a document **and** as a fragment, re-encoded byte for byte. **201 × 2.** |
+| **Requirement register** | Every `[V2G2-nnn]` cited anywhere in the repository checked against the text of ISO 15118-2:2014 itself — **112** cited, against the standard's **852** — and every `[V2G20-nnnn]` against ISO 15118-20:2022 and its Amd 1:2026. Each is read in the text before a test asserts it: every one of the 111 ISO 15118-2 requirements and 90 ISO 15118-20 ones cited where the code implements it is named by a test, and `cargo test --test claims` fails on one that is not (`scripts/requirement-coverage.sh` prints the classes). |
+| **Differential certificates** | Chains, Ed448 chains and the -2 contract-key envelope minted by **OpenSSL**; -20 envelopes (secp521r1, X448) and Ed448 and SHAKE256 vectors by `cryptography` (OpenSSL-backed), opened here and sealed here to the same bytes (`scripts/make-test-pki.sh`); the TPM 2.0 contract-key blob imported by **`swtpm`**, whose signature verifies (`scripts/verify-tpm-import.sh`); all ten OEM provisioning leaves of **Hubject's published test PKI** verify to its real V2G Root under -2's rules, and Table F.5's profile refuses them for the `keyAgreement` they omit \[V2G2-822\] (`tests/pki_pool.rs`). |
+| **Captured sessions** | **3 958** messages from sixteen captures — dSPACE DS5366 hardware against **Josev** and **RiseV2G** — re-encoded byte for byte: ISO 15118-2 AC and DC, pause, renegotiation, sales tariff, multi-EVSE SLAC, ISO 15118-20 AC bidirectional and DC over TLS 1.3 and mutual TLS, four Plug & Charge sessions whose signatures verify, and a DIN session. |
 | **Live peers** | This crate's engines on a real link: **Josev** 8 of 8 rows, both roles; **EVerest** 4 of 4, Plug & Charge included — see [below](#live-peers). |
 
 ```text
-scripts/verify-grammars.sh   all 2 / 80 / 54 / 42 / 48 / 38 / 34 / 48 / 49 element
-                             grammars agree with the reference  (395 total)
-scripts/verify-messages.sh   all 166 documents round-trip against the reference
-                             all 166 fragments round-trip against the reference
-scripts/verify-captures.sh   3760 messages decoded, 3760 re-encoded byte-identical,
-                             198 DIN frames declined by name,
+scripts/verify-grammars.sh   all 2 / 80 / 54 / 42 / 48 / 38 / 34 / 48 / 49 / 81
+                             element grammars agree with the reference  (476 total)
+scripts/verify-messages.sh   all 201 documents round-trip against the reference
+                             all 201 fragments round-trip against the reference
+scripts/verify-captures.sh   3958 messages decoded, 3958 re-encoded byte-identical,
+                             198 of them DIN,
                              4/4 Plug & Charge authorizations verify
 ```
 
@@ -116,7 +116,7 @@ in encoder and decoder passes a round trip and fails this.
 
 ```text
 scripts/verify-citations.sh  every [V2G2-nnn] cited in this repository names a
-                             requirement ISO 15118-2:2014 defines  (110 of 852)
+                             requirement ISO 15118-2:2014 defines  (112 of 852)
                              and every [V2G20-nnnn] one ISO 15118-20:2022
                              or its Amd 1:2026 defines
 ```

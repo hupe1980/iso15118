@@ -6,6 +6,75 @@ breaking one, and it is bumped whenever the public API changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 versioning follows [Cargo's pre-1.0 semver](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## [0.11.0] — 2026-12-17
+
+**DIN SPEC 70121's message set, every cited requirement asserted by a test, and
+the defects that work found.** The API is additive (`cargo semver-checks`: no
+update required); the **behaviour** is stricter in the ways below, each of
+which still compiles.
+
+### Changed — stricter, and silent at compile time
+
+- **`Profile::OemProvisioningCertificate` requires `keyAgreement`** beside
+  `digitalSignature`, under both generations \[V2G2-822\] \[V2G20-822\]. Its
+  key is the static half of the contract-key envelope's ECDH. Hubject's
+  published test pool omits the bit on all ten of its OEM provisioning leaves;
+  they are now refused with `ChainError::Profile`, and validate under
+  `Profile::Unchecked`.
+- **`Profile::ContractCertificate` under `Policy::iso2` requires
+  `keyAgreement`** too: -2's `CertificateUpdate` does its ECDH with the contract
+  key \[V2G2-821\] \[V2G2-822\]. Unchanged under `Policy::iso20`.
+- **`Policy::iso2` accepts secp256r1 with `ecdsa-with-SHA256` only**
+  \[V2G2-006\]: any other curve or signature algorithm anywhere in the path is
+  `ChainError::AlgorithmNotAllowed`. P-521 chains validated under -2 before.
+- **The -2 ordering graph reads two response fields.** After
+  `ReceiptRequired = true` only `MeteringReceiptReq` (or the stop) may follow,
+  and an unrequested receipt is refused \[V2G2-575\] \[V2G2-577\]
+  \[V2G2-795\]; after `EVSEProcessing = Ongoing` only the same request may
+  \[V2G2-688\]; after `PowerDeliveryReq(Renegotiate)` only
+  `ChargeParameterDiscoveryReq` \[V2G2-813\]; a DC contract session returns to
+  parameter discovery from the charge loop only directly after a metering
+  receipt \[V2G2-797\]. `Flow::responded` feeds them; the drivers call it.
+- **An ISO 15118-20 `FAILED_*` ends the communication** on both sides
+  \[V2G20-2220\] \[V2G20-2222\]: `evcc::Close::Failed` and `secc::Close::Failed`.
+  -2 still waits for `SessionStopReq`.
+
+### Fixed
+
+- The ongoing timer started at the first request of a processing loop; it now
+  starts at the first `Ongoing` response, received or sent \[V2G2-710\]
+  \[V2G2-712\] \[V2G20-710\] \[V2G20-712\]. Cable check and pre-charge still
+  count from their first request \[V2G2-700\] \[V2G2-704\].
+- Both drivers kept that timer running after `EVSEProcessing = Finished`, so a
+  vehicle taking its time over the next request was closed, or refused, as
+  overdue \[V2G2-703\] \[V2G2-711\] \[V2G2-713\] \[V2G20-2101\] \[V2G20-2102\].
+- The station stopped its communication-setup timer at the handshake instead
+  of at `SessionSetupRes`, giving a silent vehicle 60 s instead of 18 s
+  \[V2G2-716\] \[V2G20-716\].
+- Citations corrected: -20 `verify_with` cited \[V2G2-771\] for
+  \[V2G20-771\]; a chain test cited \[V2G2-923\] (TLS) for \[V2G2-924\];
+  `sdp::Event::Conflict` misread \[V2G2-144\].
+- `p521` floor 0.14.1 (RUSTSEC-2026-0662); the lockfile takes `serde_json`
+  1.0.157 and `url` 2.5.9 (dev-dependencies only).
+
+### Added
+
+- **`din`** (off by default): DIN SPEC 70121's message set, generated from the
+  `urn:din:70121:2012` schemas, as `iso15118::din` and `Message::Din` under
+  `Protocol::Din70121`. 81 of 81 grammars and 35 of 35 messages agree with
+  `exificient`, documents and fragments; the 198 captured DIN frames re-encode
+  byte for byte; fuzzed in `messages` and `fragments`. **Unauthenticated**: no
+  TLS, and `EVCCID` is replayable. No driver negotiates DIN: its ordering graph
+  and timers are in the DIN text.
+- `session::iso2::receipt_required`, `session::iso2::processing_ongoing`,
+  `Sequencer::receipt_required`, `Sequencer::processing_ongoing`,
+  `Flow::responded`.
+- Every requirement cited in `src/` is named by a test that asserts it — 111
+  of ISO 15118-2 and 90 of ISO 15118-20 — and `cargo test --test claims` fails
+  on one that is not. `scripts/requirement-coverage.sh` reports both
+  generations.
+- The `fragments` fuzz target covers the two `AC_DER` sets.
+
 ## [0.10.0] — 2026-12-06
 
 **The OCSP request, built and never sent.** Additive.
@@ -765,6 +834,7 @@ charging-profile rule is implemented.
 
 Earlier releases predate this file.
 
+[0.11.0]: https://github.com/hupe1980/iso15118/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/iso15118/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/iso15118/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/iso15118/compare/v0.7.0...v0.8.0

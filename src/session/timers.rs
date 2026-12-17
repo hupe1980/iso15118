@@ -305,6 +305,57 @@ pub mod sdp {
     pub const MAX_REQUESTS: u32 = 50;
 }
 
+/// Where `response` leaves an `..._Ongoing` loop: `Some(true)` when it carries
+/// `EVSEProcessing = Finished`, `Some(false)` when it carries any other value,
+/// `None` when it is not one of the responses a loop budget covers.
+///
+/// The ongoing timer **starts** at the first response that is not `Finished` —
+/// on receipt for the vehicle \[V2G2-710\], \[V2G20-710\], on sending for
+/// the station \[V2G2-712\], \[V2G20-712\] — and **stops** at one that is:
+/// the vehicle stops `V2G_EVCC_Ongoing_Timer` when it receives one
+/// \[V2G2-711\], \[V2G2-703\], \[V2G20-2101\], \[V2G20-1399\], and the
+/// station stops `V2G_SECC_Ongoing_Timer` when it sends one \[V2G2-713\],
+/// \[V2G20-2102\]. Pre-charge has no such field: the vehicle ends it by moving
+/// on \[V2G2-707\], which leaves the phase.
+#[cfg(all(
+    any(feature = "evcc", feature = "secc"),
+    any(feature = "iso2", feature = "iso20-common")
+))]
+pub(crate) fn loop_finished(response: &crate::message::Message) -> Option<bool> {
+    use crate::message::Message;
+    match response {
+        #[cfg(feature = "iso2")]
+        Message::Iso2(doc) => {
+            use crate::iso2::{BodyChoice as B, Document, EVSEProcessing};
+            let Document::V2GMessage(m) = &**doc else { return None };
+            let processing = match &m.body.choice {
+                Some(B::AuthorizationRes(r)) => r.evse_processing,
+                Some(B::ChargeParameterDiscoveryRes(r)) => r.evse_processing,
+                Some(B::CableCheckRes(r)) => r.evse_processing,
+                _ => return None,
+            };
+            Some(processing == EVSEProcessing::Finished)
+        }
+        #[cfg(feature = "iso20-common")]
+        Message::Iso20(doc) => {
+            use crate::iso20::{common::Processing, messages::Document as D};
+            match &**doc {
+                D::AuthorizationRes(r) => Some(r.evse_processing == Processing::Finished),
+                D::ScheduleExchangeRes(r) => Some(r.evse_processing == Processing::Finished),
+                _ => None,
+            }
+        }
+        #[cfg(feature = "iso20-dc")]
+        Message::Iso20Dc(doc) => match &**doc {
+            crate::iso20::dc::Document::DCCableCheckRes(r) => {
+                Some(r.evse_processing == crate::iso20::common::Processing::Finished)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Which timer a [`Timers`] set is tracking.
 ///
 /// They are independent: a session can be inside its ongoing-retry window and
@@ -574,5 +625,310 @@ mod tests {
     fn the_ongoing_window_closes_before_the_sequence_window() {
         assert!(iso20::SECC_ONGOING_PERFORMANCE_TIME < iso20::SECC_SEQUENCE_TIMEOUT);
         assert!(iso2::SECC_ONGOING_PERFORMANCE_TIME < iso2::SECC_SEQUENCE_TIMEOUT);
+    }
+
+    /// Every timing constant against the figure its table gives, one row per
+    /// parameter, citing the requirement that has the role implement it.
+    ///
+    /// What each timer *does* — when it starts, what stops it, what its expiry
+    /// ends — is tested against the role drivers in `tests/session.rs` and
+    /// `tests/session_iso20.rs`; this pins the numbers they run on.
+    #[test]
+    fn every_timing_constant_is_the_figure_its_table_gives() {
+        let s = Millis::from_secs;
+        let ms = Millis::from_millis;
+        let rows = [
+            // ISO 15118-2 Table 109.
+            ("[V2G2-443] V2G_SECC_Sequence_Timeout", iso2::SECC_SEQUENCE_TIMEOUT, s(60)),
+            ("[V2G2-711] V2G_EVCC_Ongoing_Timeout", iso2::EVCC_ONGOING_TIMEOUT, s(60)),
+            (
+                "[V2G2-712] V2G_SECC_Ongoing_Performance_Time",
+                iso2::SECC_ONGOING_PERFORMANCE_TIME,
+                s(55),
+            ),
+            // ISO 15118-2 Table 111 [V2G2-605].
+            (
+                "[V2G2-446] [V2G2-448] V2G_EVCC_CommunicationSetup_Timeout",
+                iso2::EVCC_COMMUNICATION_SETUP_TIMEOUT,
+                s(20),
+            ),
+            (
+                "[V2G2-716] V2G_SECC_CommunicationSetup_Performance_Time",
+                iso2::SECC_COMMUNICATION_SETUP_PERFORMANCE_TIME,
+                s(18),
+            ),
+            ("[V2G2-700] V2G_EVCC_CableCheck_Timeout", iso2::EVCC_CABLE_CHECK_TIMEOUT, s(40)),
+            (
+                "[V2G2-605] V2G_SECC_CableCheck_Performance_Time",
+                iso2::SECC_CABLE_CHECK_PERFORMANCE_TIME,
+                s(38),
+            ),
+            ("[V2G2-704] V2G_EVCC_PreCharge_Timeout", iso2::EVCC_PRE_CHARGE_TIMEOUT, s(7)),
+            (
+                "[V2G2-605] V2G_SECC_PreCharge_Performance_Time",
+                iso2::SECC_PRE_CHARGE_PERFORMANCE_TIME,
+                s(5),
+            ),
+            // ISO 15118-20 Table 215.
+            (
+                "[V2G20-434] V2G_EVCC_Sequence_Performance_Time",
+                iso20::EVCC_SEQUENCE_PERFORMANCE_TIME,
+                s(40),
+            ),
+            (
+                "[V2G20-441] [V2G20-443] V2G_SECC_Sequence_Timeout",
+                iso20::SECC_SEQUENCE_TIMEOUT,
+                s(60),
+            ),
+            ("[V2G20-436] [V2G20-438] V2G_EVCC_Msg_Timeout", iso20::MSG_TIMEOUT_DEFAULT, s(2)),
+            (
+                "[V2G20-435] V2G_SECC_Msg_Performance_Time",
+                iso20::SECC_MSG_PERFORMANCE_DEFAULT,
+                ms(1_500),
+            ),
+            ("[V2G20-710] [V2G20-2101] V2G_EVCC_Ongoing_Timeout", iso20::ONGOING_TIMEOUT, s(60)),
+            (
+                "[V2G20-712] [V2G20-2102] V2G_SECC_Ongoing_Performance_Time",
+                iso20::SECC_ONGOING_PERFORMANCE_TIME,
+                s(55),
+            ),
+            // ISO 15118-20 Tables 216-218: the AC, DC and WPT charge loops.
+            (
+                "[V2G20-1499] [V2G20-1501] [V2G20-5069] V2G_EVCC_Sequence_Performance_Time",
+                iso20::EVCC_CHARGE_LOOP_SEQUENCE_PERFORMANCE_TIME,
+                ms(250),
+            ),
+            (
+                "[V2G20-1500] [V2G20-1502] [V2G20-5070] V2G_SECC_Sequence_Timeout",
+                iso20::SECC_CHARGE_LOOP_SEQUENCE_TIMEOUT,
+                ms(500),
+            ),
+            // ISO 15118-20 Table 221 [V2G20-605].
+            (
+                "[V2G20-2298] [V2G20-448] V2G_EVCC_CommunicationSetup_Timeout",
+                iso20::EVCC_COMMUNICATION_SETUP_TIMEOUT,
+                s(20),
+            ),
+            (
+                "[V2G20-2303] [V2G20-716] V2G_SECC_CommunicationSetup_Performance_Time",
+                iso20::SECC_COMMUNICATION_SETUP_PERFORMANCE_TIME,
+                s(18),
+            ),
+            // ISO 15118-20 Table 223 [V2G20-1774].
+            (
+                "[V2G20-700] [V2G20-1398] V2G_EVCC_DC_CableCheck_Timeout",
+                iso20::EVCC_CABLE_CHECK_TIMEOUT,
+                s(40),
+            ),
+            (
+                "[V2G20-1774] V2G_SECC_DC_CableCheck_Performance_Time",
+                iso20::SECC_CABLE_CHECK_PERFORMANCE_TIME,
+                s(38),
+            ),
+            (
+                "[V2G20-704] [V2G20-706] V2G_EVCC_DC_PreCharge_Timeout",
+                iso20::EVCC_PRE_CHARGE_TIMEOUT,
+                s(10),
+            ),
+            (
+                "[V2G20-1774] V2G_SECC_DC_PreCharge_Performance_Time",
+                iso20::SECC_PRE_CHARGE_PERFORMANCE_TIME,
+                s(9),
+            ),
+        ];
+        for (parameter, constant, table) in rows {
+            assert_eq!(constant, table, "{parameter}");
+        }
+    }
+
+    /// The per-message figures each ISO 15118-20 request is given, by the
+    /// table that gives them: Table 215 for `CommonMessages`, 216 for AC, 217
+    /// for DC, 218 for WPT. Checked through [`Request::of`] on real messages,
+    /// so a charge-loop request of any set that is not classified as one shows
+    /// up here.
+    ///
+    /// [`Request::of`]: crate::session::iso20::Request::of
+    #[cfg(all(feature = "iso20-ac", feature = "iso20-dc", feature = "iso20-wpt"))]
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one row per message; the table is the test")]
+    fn every_iso20_request_gets_its_table_s_message_figures() {
+        use crate::iso20::{ac, dc, messages as cm, wpt};
+        use crate::message::Message;
+        use crate::session::iso20::Request;
+        use alloc::boxed::Box;
+
+        let s = Millis::from_secs;
+        let ms = Millis::from_millis;
+        // (requirement, message, V2G_EVCC_Msg_Timeout, V2G_SECC_Msg_Performance_Time,
+        //  V2G_EVCC_Sequence_Performance_Time)
+        let rows = [
+            (
+                "[V2G20-434] [V2G20-435] [V2G20-436] SessionSetupReq",
+                Message::Iso20(Box::new(cm::Document::SessionSetupReq(
+                    cm::SessionSetupReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-434] [V2G20-435] ServiceDetailReq",
+                Message::Iso20(Box::new(cm::Document::ServiceDetailReq(
+                    cm::ServiceDetailReq::minimal(),
+                ))),
+                s(5),
+                ms(4_500),
+                s(40),
+            ),
+            (
+                "[V2G20-434] [V2G20-435] PowerDeliveryReq",
+                Message::Iso20(Box::new(cm::Document::PowerDeliveryReq(
+                    cm::PowerDeliveryReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-1499] [V2G20-1500] AC_ChargeLoopReq",
+                Message::Iso20Ac(Box::new(ac::Document::ACChargeLoopReq(
+                    ac::ACChargeLoopReq::minimal(),
+                ))),
+                ms(500),
+                ms(250),
+                ms(250),
+            ),
+            (
+                "[V2G20-1501] [V2G20-1502] DC_CableCheckReq",
+                Message::Iso20Dc(Box::new(dc::Document::DCCableCheckReq(
+                    dc::DCCableCheckReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-1501] [V2G20-1502] DC_PreChargeReq",
+                Message::Iso20Dc(Box::new(dc::Document::DCPreChargeReq(
+                    dc::DCPreChargeReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-1501] [V2G20-1502] DC_ChargeLoopReq",
+                Message::Iso20Dc(Box::new(dc::Document::DCChargeLoopReq(
+                    dc::DCChargeLoopReq::minimal(),
+                ))),
+                ms(500),
+                ms(250),
+                ms(250),
+            ),
+            (
+                "[V2G20-1501] [V2G20-1502] DC_WeldingDetectionReq",
+                Message::Iso20Dc(Box::new(dc::Document::DCWeldingDetectionReq(
+                    dc::DCWeldingDetectionReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-5069] [V2G20-5070] WPT_PairingReq",
+                Message::Iso20Wpt(Box::new(wpt::Document::WPTPairingReq(
+                    wpt::WPTPairingReq::minimal(),
+                ))),
+                s(2),
+                ms(1_500),
+                s(40),
+            ),
+            (
+                "[V2G20-5069] [V2G20-5070] WPT_ChargeLoopReq",
+                Message::Iso20Wpt(Box::new(wpt::Document::WPTChargeLoopReq(
+                    wpt::WPTChargeLoopReq::minimal(),
+                ))),
+                ms(500),
+                ms(250),
+                ms(250),
+            ),
+        ];
+        for (what, message, timeout, performance, sequence) in rows {
+            let request = Request::of(&message).unwrap_or_else(|| panic!("{what} is a request"));
+            assert_eq!(request.response_timeout(), timeout, "{what}: V2G_EVCC_Msg_Timeout");
+            assert_eq!(
+                request.performance_time(),
+                performance,
+                "{what}: V2G_SECC_Msg_Performance_Time"
+            );
+            assert_eq!(
+                request.sequence_performance_time(),
+                sequence,
+                "{what}: V2G_EVCC_Sequence_Performance_Time"
+            );
+        }
+    }
+
+    /// A loop budget stops at `EVSEProcessing = Finished` \[V2G2-703\],
+    /// \[V2G2-711\], \[V2G20-1399\], \[V2G20-2101\], and at nothing else: the
+    /// `Ongoing` values keep it running, and pre-charge, which has no such
+    /// field, ends only when the vehicle moves on \[V2G2-707\].
+    #[cfg(all(feature = "iso2", feature = "iso20-dc", any(feature = "evcc", feature = "secc")))]
+    #[test]
+    fn only_a_finished_answer_ends_an_ongoing_loop() {
+        use crate::iso2::{BodyChoice as B, EVSEProcessing as P2};
+        use crate::iso20::common::Processing as P20;
+        use crate::iso20::{dc, messages as cm};
+        use crate::message::Message;
+        use alloc::boxed::Box;
+
+        let iso2 = |choice: B| {
+            Message::Iso2(Box::new(crate::iso2::Document::V2GMessage(crate::iso2::V2GMessage {
+                header: crate::iso2::MessageHeader::minimal(),
+                body: crate::iso2::Body { choice: Some(choice) },
+            })))
+        };
+        let auth2 = |p| {
+            iso2(B::AuthorizationRes(crate::iso2::AuthorizationRes {
+                evse_processing: p,
+                ..crate::iso2::AuthorizationRes::minimal()
+            }))
+        };
+        let cable2 = |p| {
+            iso2(B::CableCheckRes(crate::iso2::CableCheckRes {
+                evse_processing: p,
+                ..crate::iso2::CableCheckRes::minimal()
+            }))
+        };
+        let auth20 = |p| {
+            Message::Iso20(Box::new(cm::Document::AuthorizationRes(cm::AuthorizationRes {
+                evse_processing: p,
+                ..cm::AuthorizationRes::minimal()
+            })))
+        };
+        let cable20 = |p| {
+            Message::Iso20Dc(Box::new(dc::Document::DCCableCheckRes(dc::DCCableCheckRes {
+                evse_processing: p,
+                ..dc::DCCableCheckRes::minimal()
+            })))
+        };
+
+        assert_eq!(loop_finished(&auth2(P2::Finished)), Some(true));
+        assert_eq!(loop_finished(&cable2(P2::Finished)), Some(true));
+        assert_eq!(loop_finished(&auth20(P20::Finished)), Some(true));
+        assert_eq!(loop_finished(&cable20(P20::Finished)), Some(true));
+        for still in [P2::Ongoing, P2::OngoingWaitingForCustomerInteraction] {
+            assert_eq!(loop_finished(&auth2(still)), Some(false));
+            assert_eq!(loop_finished(&cable2(still)), Some(false));
+        }
+        for still in [P20::Ongoing, P20::OngoingWaitingForCustomerInteraction] {
+            assert_eq!(loop_finished(&auth20(still)), Some(false));
+            assert_eq!(loop_finished(&cable20(still)), Some(false));
+        }
+        assert_eq!(
+            loop_finished(&iso2(B::PreChargeRes(crate::iso2::PreChargeRes::minimal()))),
+            None,
+            "pre-charge ends when the vehicle moves on, not on an answer"
+        );
     }
 }

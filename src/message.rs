@@ -34,6 +34,10 @@ pub enum Message {
     #[cfg(feature = "iso2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "iso2")))]
     Iso2(Box<crate::iso2::Document>),
+    /// A DIN SPEC 70121 message. Unauthenticated: DIN runs without TLS.
+    #[cfg(feature = "din")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "din")))]
+    Din(Box<crate::din::Document>),
     /// An ISO 15118-20 `CommonMessages` message.
     #[cfg(feature = "iso20-common")]
     #[cfg_attr(docsrs, doc(cfg(feature = "iso20-common")))]
@@ -133,6 +137,14 @@ impl Message {
                     .map(|m| Self::Iso2(Box::new(m)))
                     .map_err(MessageError::Exi)
             }
+            // DIN shares `0x8001` with -2 and the handshake; only the
+            // negotiated protocol says which grammar the bytes are in.
+            #[cfg(feature = "din")]
+            (PayloadType::ExiEncodedV2gMessage, Some(Protocol::Din70121)) => {
+                crate::din::Document::from_bytes(bytes)
+                    .map(|m| Self::Din(Box::new(m)))
+                    .map_err(MessageError::Exi)
+            }
             // The -20 payload types are only legal once -20 has actually been
             // negotiated. Decoding one in an unnegotiated session, or in a -2
             // one, would let a peer step outside the generation it agreed to.
@@ -186,8 +198,8 @@ impl Message {
                 Err(MessageError::NotForThisSession { payload_type, protocol })
             }
             // The payload type *is* this session's, and there is no message set
-            // compiled in for it — DIN SPEC 70121, or a -20 schema set behind a
-            // feature that is off. Ignoring would silently drop a message this
+            // compiled in for it — DIN SPEC 70121 without `din`, or a -20 schema
+            // set behind a feature that is off. Ignoring would silently drop a message this
             // session is genuinely part of, so it is reported; the caller's own
             // codec rides `Connection::next_frame`.
             _ => Err(MessageError::NoCodec { payload_type, protocol }),
@@ -201,6 +213,8 @@ impl Message {
             Self::AppProtocolRes(m) => m.to_vec(),
             #[cfg(feature = "iso2")]
             Self::Iso2(m) => m.to_vec(),
+            #[cfg(feature = "din")]
+            Self::Din(m) => m.to_vec(),
             #[cfg(feature = "iso20-common")]
             Self::Iso20(m) => m.to_vec(),
             #[cfg(feature = "iso20-ac")]
@@ -227,6 +241,8 @@ impl Message {
             Self::AppProtocolReq(_) | Self::AppProtocolRes(_) => PayloadType::ExiEncodedV2gMessage,
             #[cfg(feature = "iso2")]
             Self::Iso2(_) => PayloadType::ExiEncodedV2gMessage,
+            #[cfg(feature = "din")]
+            Self::Din(_) => PayloadType::ExiEncodedV2gMessage,
             #[cfg(feature = "iso20-common")]
             Self::Iso20(_) => PayloadType::Part20Main,
             #[cfg(feature = "iso20-ac")]
@@ -266,6 +282,14 @@ impl Message {
                 },
                 other => other.name(),
             },
+            #[cfg(feature = "din")]
+            Self::Din(m) => match &**m {
+                crate::din::Document::V2GMessage(v) => match &v.body.choice {
+                    Some(choice) => choice.name(),
+                    None => "V2G_Message",
+                },
+                other => other.name(),
+            },
             #[cfg(feature = "iso20-common")]
             Self::Iso20(m) => m.name(),
             #[cfg(feature = "iso20-ac")]
@@ -295,7 +319,7 @@ impl Message {
     /// on that; see [`session::Flow::failed`](crate::session::Flow::failed).
     #[must_use]
     pub fn outcome(&self) -> Option<Outcome> {
-        #[cfg(any(feature = "iso2", feature = "iso20-common"))]
+        #[cfg(any(feature = "iso2", feature = "iso20-common", feature = "din"))]
         fn classify(is_ok: bool, is_warning: bool) -> Outcome {
             match (is_ok, is_warning) {
                 (true, _) => Outcome::Ok,
@@ -311,6 +335,12 @@ impl Message {
             #[cfg(feature = "iso2")]
             Self::Iso2(m) => {
                 let crate::iso2::Document::V2GMessage(v) = &**m else { return None };
+                let code = v.body.choice.as_ref()?.response_code()?;
+                Some(classify(code.is_ok(), code.is_warning()))
+            }
+            #[cfg(feature = "din")]
+            Self::Din(m) => {
+                let crate::din::Document::V2GMessage(v) = &**m else { return None };
                 let code = v.body.choice.as_ref()?.response_code()?;
                 Some(classify(code.is_ok(), code.is_warning()))
             }
@@ -443,6 +473,22 @@ impl Message {
                     },
                 ))))
             }
+            #[cfg(feature = "din")]
+            Self::Din(m) => {
+                let crate::din::Document::V2GMessage(v) = &**m else { return None };
+                let code = crate::din::ResponseCode::from_index(u64::from(code)).ok()?;
+                let body = v.body.choice.as_ref()?.refusal(code)?;
+                Some(Self::Din(alloc::boxed::Box::new(crate::din::Document::V2GMessage(
+                    crate::din::V2GMessage {
+                        header: crate::din::MessageHeader {
+                            session_id: v.header.session_id.clone(),
+                            notification: None,
+                            signature: None,
+                        },
+                        body: crate::din::Body { choice: Some(body) },
+                    },
+                ))))
+            }
             #[cfg(feature = "iso20-common")]
             Self::Iso20(m) => {
                 let code = crate::iso20::common::ResponseCode::from_index(u64::from(code)).ok()?;
@@ -494,6 +540,13 @@ impl Message {
                 // -2 wraps every message in one `V2G_Message` root, so there is
                 // exactly one place a session id can be.
                 crate::iso2::Document::V2GMessage(v) => {
+                    SessionId::from_slice(&v.header.session_id).ok()
+                }
+                _ => None,
+            },
+            #[cfg(feature = "din")]
+            Self::Din(m) => match &**m {
+                crate::din::Document::V2GMessage(v) => {
                     SessionId::from_slice(&v.header.session_id).ok()
                 }
                 _ => None,
@@ -550,6 +603,14 @@ impl Message {
             #[cfg(feature = "iso2")]
             Self::Iso2(m) => match &mut **m {
                 crate::iso2::Document::V2GMessage(v) => {
+                    v.header.session_id = id.as_bytes().to_vec();
+                    true
+                }
+                _ => false,
+            },
+            #[cfg(feature = "din")]
+            Self::Din(m) => match &mut **m {
+                crate::din::Document::V2GMessage(v) => {
                     v.header.session_id = id.as_bytes().to_vec();
                     true
                 }

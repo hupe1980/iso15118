@@ -95,7 +95,7 @@ pub struct SeccConfig {
     /// vehicle's stated priority decides which of the ones in common is used,
     /// and the standard requires the station to honour it.
     ///
-    /// A generation this build has no message set for — `Din70121`, or `Iso2`
+    /// A generation this build has no session engine for — `Din70121`, or `Iso2`
     /// without the `iso2` feature — is dropped from the set before the
     /// handshake sees it, so the station never agrees to something it cannot
     /// then speak, *and* still falls back to a generation both sides do have.
@@ -312,6 +312,11 @@ pub enum Close {
     Refused,
     /// The vehicle offered no protocol this station speaks.
     NoCommonProtocol,
+    /// This station answered an ISO 15118-20 request with a `FAILED_*` code,
+    /// which ends the communication once the answer is sent
+    /// \[V2G20-2222\]. Close the TLS connection after the transmit queue
+    /// drains.
+    Failed,
     /// The byte stream stopped being a V2G session, and there is nothing to
     /// answer.
     ///
@@ -335,6 +340,7 @@ impl fmt::Display for Close {
             Self::Timeout(t) => write!(f, "{} timer expired", t.name()),
             Self::Refused => f.write_str("the vehicle broke the message ordering rules"),
             Self::NoCommonProtocol => f.write_str("no protocol in common"),
+            Self::Failed => f.write_str("the station answered FAILED"),
             Self::Fatal => f.write_str("the byte stream is not a V2G session"),
         }
     }
@@ -367,6 +373,8 @@ pub struct Secc {
     /// The flow phase the last accepted request left the session in, so that
     /// entering a new one can start (or stop) that phase's loop budget.
     phase: Option<&'static str>,
+    /// A processing loop's budget, held until the first `Ongoing` starts it.
+    pending_loop: Option<Millis>,
     /// The phase whose loop budget ran out, until the next request carries the
     /// `FAILED` that \[V2G2-713\] owes the vehicle. See [`Event::Overdue`].
     overdue: Option<&'static str>,
@@ -391,12 +399,18 @@ impl Secc {
             established: false,
             outstanding: None,
             phase: None,
+            pending_loop: None,
             overdue: None,
             closed: false,
         }
     }
 
     /// Records that the transport connection is up, starting the setup timer.
+    ///
+    /// `now` is the instant the timer counts from. ISO 15118-2 counts from
+    /// the data link (D-LINK_READY) \[V2G2-714\], ISO 15118-20 from the
+    /// TCP or TLS connection \[V2G20-2303\]. A station serving both passes
+    /// the data-link instant, which can only close a -20 session sooner.
     pub fn opened(&mut self, now: Instant) {
         self.timers.arm(Timer::CommunicationSetup, now, self.config.setup_timeout);
     }
@@ -490,7 +504,6 @@ impl Secc {
             if self.flow.is_some() {
                 return Err(SeccError::HandshakeRepeated);
             }
-            self.timers.disarm(Timer::CommunicationSetup);
             // A generation whose message set this build does not have is not a
             // protocol in common, whatever the configuration says. Agreeing to
             // one and then failing on its first message would be worse than
@@ -730,11 +743,12 @@ impl Secc {
         // the next request is read. This is what stops a peer from carrying on
         // down the flow as though the failure had not happened — and the
         // sequence timer below bounds how long the station waits for the stop.
-        if response.outcome().is_some_and(crate::message::Outcome::is_failure)
-            && let Some(flow) = self.flow.as_mut()
-        {
-            trace_close!(message = response.name(), "failure response; awaiting SessionStopReq");
-            flow.failed();
+        //
+        // A charge-loop response asking for a metering receipt constrains the
+        // next request the same way.
+        let failed = response.outcome().is_some_and(crate::message::Outcome::is_failure);
+        if let Some(flow) = self.flow.as_mut() {
+            flow.responded(&response);
         }
         let wait = if is_iso20_charge_loop_response(&response) {
             self.config.charge_loop_sequence_timeout
@@ -743,11 +757,36 @@ impl Secc {
         };
         self.conn.send(&response)?;
         self.outstanding = None;
+        // The setup budget runs until a `SessionSetupRes` is on the wire, not
+        // until the handshake \[V2G2-716\], \[V2G20-716\].
+        if response.name() == "SessionSetupRes" {
+            self.timers.disarm(Timer::CommunicationSetup);
+        }
+        // Having answered `Finished`, the station is no longer the one
+        // deciding, so its loop budget stops \[V2G2-713\], \[V2G20-2102\].
+        // The first `Ongoing` sent starts it \[V2G2-712\], \[V2G20-712\].
+        match crate::session::timers::loop_finished(&response) {
+            Some(true) => {
+                self.timers.disarm(Timer::Ongoing);
+                self.pending_loop = None;
+            }
+            Some(false) => {
+                if let Some(budget) = self.pending_loop.take() {
+                    self.timers.arm(Timer::Ongoing, now, budget);
+                }
+            }
+            None => {}
+        }
 
         match self.flow.as_ref() {
             Some(flow) if flow.is_paused() => self.close(Close::Paused),
             Some(flow) if flow.is_finished() => self.close(Close::Normal),
             _ if self.closed => {}
+            // \[V2G20-2222\]: a -20 station that sent `FAILED*` terminates the
+            // communication; it does not wait for a stop.
+            _ if failed && self.conn.protocol() == Some(Protocol::Iso20) => {
+                self.close(Close::Failed);
+            }
             _ => {
                 // Still going: the vehicle owes the next request — the next one
                 // in the flow, or `SessionStopReq` if this answer was a
@@ -822,9 +861,13 @@ impl Secc {
             return;
         }
         self.phase = Some(phase);
+        self.timers.disarm(Timer::Ongoing);
+        self.pending_loop = None;
         match flow.loop_timeout(Role::Secc, self.config.loop_budgets) {
-            Some(budget) => self.timers.arm(Timer::Ongoing, now, budget),
-            None => self.timers.disarm(Timer::Ongoing),
+            Some(budget) if flow.loop_starts_at_request() => {
+                self.timers.arm(Timer::Ongoing, now, budget);
+            }
+            budget => self.pending_loop = budget,
         }
     }
 
@@ -1083,4 +1126,42 @@ impl std::error::Error for SeccError {
 /// (Tables 216–219). The names are unique across generations.
 fn is_iso20_charge_loop_response(response: &Message) -> bool {
     response.name().ends_with("_ChargeLoopRes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// \[V2G20-1500\], \[V2G20-1502\], \[V2G20-5070\]: after an AC, DC or WPT
+    /// charge-loop response the station waits Tables 216-218's 0,5 s for the
+    /// next request, and the ordinary 60 s after anything else.
+    #[cfg(all(feature = "iso20-ac", feature = "iso20-dc", feature = "iso20-wpt"))]
+    #[test]
+    fn every_charge_loop_response_gets_the_charge_loop_sequence_timeout() {
+        use crate::iso20::{ac, dc, wpt};
+        use crate::session::timers::iso20 as t;
+
+        let config = SeccConfig::default();
+        assert_eq!(config.charge_loop_sequence_timeout, t::SECC_CHARGE_LOOP_SEQUENCE_TIMEOUT);
+        assert_eq!(config.sequence_timeout, t::SECC_SEQUENCE_TIMEOUT);
+
+        let loops = [
+            Message::Iso20Ac(Box::new(ac::Document::ACChargeLoopRes(
+                ac::ACChargeLoopRes::minimal(),
+            ))),
+            Message::Iso20Dc(Box::new(dc::Document::DCChargeLoopRes(
+                dc::DCChargeLoopRes::minimal(),
+            ))),
+            Message::Iso20Wpt(Box::new(wpt::Document::WPTChargeLoopRes(
+                wpt::WPTChargeLoopRes::minimal(),
+            ))),
+        ];
+        for response in &loops {
+            assert!(is_iso20_charge_loop_response(response), "{}", response.name());
+        }
+        let not_a_loop = Message::Iso20Dc(Box::new(dc::Document::DCCableCheckRes(
+            dc::DCCableCheckRes::minimal(),
+        )));
+        assert!(!is_iso20_charge_loop_response(&not_a_loop));
+    }
 }

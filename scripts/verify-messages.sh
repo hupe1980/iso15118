@@ -65,7 +65,8 @@ iso20_dc:iso15118-20/V2G_CI_DC.xsd:urn:iso:std:iso:15118:-20:DC
 iso20_wpt:iso15118-20/V2G_CI_WPT.xsd:urn:iso:std:iso:15118:-20:WPT
 iso20_acdp:iso15118-20/V2G_CI_ACDP.xsd:urn:iso:std:iso:15118:-20:ACDP
 iso20_ac_der_iec:iso15118-20/V2G_CI_AC_DER_IEC.xsd:urn:iso:std:iso:15118:-20:AC,urn:iso:std:iso:15118:-20:AC-DER-IEC
-iso20_ac_der_sae:iso15118-20/V2G_CI_AC_DER_SAE.xsd:urn:iso:std:iso:15118:-20:AC,urn:iso:std:iso:15118:-20:AC-DER-SAE"
+iso20_ac_der_sae:iso15118-20/V2G_CI_AC_DER_SAE.xsd:urn:iso:std:iso:15118:-20:AC,urn:iso:std:iso:15118:-20:AC-DER-SAE
+din:din70121/V2G_CI_MsgDef.xsd:urn:din:70121:2012:MsgDef,urn:din:70121:2012:MsgBody"
 
 # Agreeing with the reference proves nothing about a schema nobody pinned: both
 # sides would read the same changed file. Refuse it before comparing.

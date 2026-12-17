@@ -5,9 +5,10 @@
 //! `tests/pki.rs` checks the core against certificates OpenSSL minted, but the
 //! people who wrote the code chose those chains, so they test what the authors
 //! thought of. This runs every limbo case the V2G profile can take — every
-//! certificate on P-256 or P-521 — with `Profile::Unchecked`: full path
-//! validation, the leaf's naming and key usage left to the caller, as limbo's
-//! own host-name and EKU expectations are.
+//! certificate the parser reads — under ISO 15118-2's rules, which refuse
+//! anything but secp256r1 with `ecdsa-with-SHA256` \[V2G2-006\], and with
+//! `Profile::Unchecked`: full path validation, the leaf's naming and key usage
+//! left to the caller, as limbo's own host-name and EKU expectations are.
 //!
 //! Every case either reaches limbo's verdict or is listed in
 //! `tests/x509_limbo/divergences.tsv` with a reason class. The test fails on a

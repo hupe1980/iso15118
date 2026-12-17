@@ -112,9 +112,10 @@ let n = answer.write_frame(&mut frame, false)?;
 # Ok::<_, iso15118::sdp::SdpError>(())
 ```
 
-The transport is echoed \[V2G2-625\]. A station answers every request \[V2G2-144\]
-from the port it arrived on \[V2G2-151\], statelessly, so there is no station-side
-engine.
+The transport is echoed \[V2G2-625\]. A station answers every request \[V2G2-144\],
+statelessly, so there is no station-side engine. Sending the answer is your
+socket's: address it to the port of the client that sent the request
+\[V2G2-151\].
 
 ### The retry engine
 

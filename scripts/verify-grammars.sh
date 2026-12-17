@@ -62,7 +62,8 @@ iso15118-20/V2G_CI_DC.xsd
 iso15118-20/V2G_CI_WPT.xsd
 iso15118-20/V2G_CI_ACDP.xsd
 iso15118-20/V2G_CI_AC_DER_IEC.xsd
-iso15118-20/V2G_CI_AC_DER_SAE.xsd"
+iso15118-20/V2G_CI_AC_DER_SAE.xsd
+din70121/V2G_CI_MsgDef.xsd"
 
 # Agreeing with the reference proves nothing about a schema nobody pinned: both
 # sides would read the same changed file. Refuse it before comparing.

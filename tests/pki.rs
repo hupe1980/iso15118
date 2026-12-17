@@ -265,7 +265,8 @@ fn a_chain_to_an_anchor_this_side_does_not_hold_is_refused() {
 }
 
 /// The signature check is the whole point, so it gets a test that changes one
-/// bit rather than one that changes a field.
+/// bit rather than one that changes a field: RFC 5280 §6.1.3 (a)(1), which
+/// \[V2G2-885\] makes the rule for every certificate validation.
 #[test]
 fn one_flipped_bit_anywhere_in_the_chain_breaks_it() {
     let root = der("root");
@@ -336,8 +337,8 @@ fn the_domain_component_a_profile_requires_is_a_validity_condition() {
     );
 }
 
-/// The SECC certificate has `digitalSignature` and not `nonRepudiation`, which
-/// Table F.4 requires of a contract certificate. Checking one chain under both
+/// \[V2G2-884\]: the SECC certificate has `digitalSignature` and not
+/// `nonRepudiation`, which Table F.4 requires of a contract certificate. Checking one chain under both
 /// profiles is what makes the key-usage rule visible: the certificate does not
 /// change, the question does.
 #[test]
@@ -379,8 +380,9 @@ fn a_chain_in_the_wrong_order_is_refused_rather_than_sorted() {
 }
 
 /// Dropping the intermediate leaves a leaf whose issuer is not the anchor.
-/// This is the shape of "the station sent a shorter chain than it should have",
-/// which \[V2G2-923\] has the peer refuse.
+/// This is the shape of "the station sent a shorter chain than it should have":
+/// a chain that does not trace up to a root the peer holds, which \[V2G2-924\]
+/// has the peer refuse.
 #[test]
 fn a_chain_with_a_missing_link_is_refused() {
     let chain = [der("secc"), der("sub1")];
@@ -454,7 +456,8 @@ fn a_pinned_intermediate_is_a_trust_anchor_like_any_other() {
 }
 
 /// A trust anchor is trusted by configuration rather than by its own signature
-/// — but it still has to be something that may *issue*. A leaf dropped into the
+/// — but it still has to be something that may *issue* (RFC 5280 §6.1.4 (k),
+/// \[V2G2-885\]). A leaf dropped into the
 /// anchor list by mistake would otherwise validate whatever it happened to have
 /// signed.
 #[test]
@@ -500,6 +503,99 @@ fn the_validated_key_is_the_one_a_signature_is_checked_against() {
     assert_eq!(key.suite(), iso15118::pnc::Suite::EcdsaSha256);
 }
 
+/// \[V2G2-884\], \[V2G2-822\]: Table F.5's OEM provisioning certificate does
+/// the envelope's ECDH, so its profile requires `keyAgreement`. The contract
+/// fixture carries the bit and validates as one; the SECC leaf, with
+/// `digitalSignature` alone, is refused under the same profile.
+#[test]
+fn an_oem_provisioning_certificate_without_key_agreement_is_refused() {
+    let root = der("root");
+    let policy = Policy::iso2(Profile::OemProvisioningCertificate);
+
+    let with = [der("contract"), der("sub2"), der("sub1")];
+    let usage = Certificate::parse(&with[0]).unwrap().key_usage.unwrap();
+    assert!(usage.contains(KeyUsage::KEY_AGREEMENT));
+    assert!(validate(&refs(&with), &[&root], policy, IN_2030).is_ok());
+
+    let without = secc_chain();
+    let usage = Certificate::parse(&without[0]).unwrap().key_usage.unwrap();
+    assert!(!usage.contains(KeyUsage::KEY_AGREEMENT));
+    assert_eq!(
+        validate(&refs(&without), &[&root], policy, IN_2030),
+        Err(ChainError::Profile { wanted: "the KeyUsage bits its profile requires" }),
+    );
+}
+
+/// \[V2G2-006\]: a key on an elliptic curve ISO 15118 has no profile for is
+/// refused when the certificate is read. The SECC leaf's `prime256v1` OID is
+/// turned into `prime239v1`'s, which differs in its last arc only.
+#[test]
+fn a_key_on_a_curve_outside_iso_15118_is_refused() {
+    const PRIME256V1: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let mut bytes = der("secc");
+    let at = bytes.windows(8).position(|w| w == PRIME256V1).expect("the curve OID");
+    bytes[at + 7] = 0x04;
+    assert_eq!(Certificate::parse(&bytes).err(), Some(pki::CertError::UnsupportedCurve));
+    assert_eq!(Certificate::parse(&der("secc")).unwrap().curve, Curve::P256);
+}
+
+/// \[V2G2-011\]: a V2G Root is issued for forty years — the fixture's is,
+/// 2020 to 2060 — and outside its validity it anchors nothing. An anchor is
+/// trusted by configuration, not by its signature, so the root's `notAfter` is
+/// rewritten to 2040 and the chain beneath it, valid to 2050, is refused in
+/// 2041 and accepted before.
+#[test]
+fn a_v2g_root_lives_forty_years_and_anchors_nothing_after() {
+    const IN_2020: i64 = 1_577_836_800; // 2020-01-01T00:00:00Z
+    const IN_2041: i64 = 2_240_611_200; // 2041-01-01T00:00:00Z
+    const IN_2060: i64 = 2_840_140_800; // 2060-01-01T00:00:00Z
+    let original = der("root");
+    let root = Certificate::parse(&original).unwrap();
+    assert_eq!((root.not_before, root.not_after), (IN_2020, IN_2060));
+
+    let (_, cert, _) = tlv(&original);
+    let cert_items = items(cert);
+    let (_, tbs, _) = tlv(cert_items[0].1);
+    let tbs_items = items(tbs);
+    // version, serialNumber, signature, issuer, validity
+    assert_eq!(tbs_items[4].0, 0x30, "validity");
+    let mut validity = encode(0x17, b"200101000000Z");
+    validity.extend(encode(0x17, b"400101000000Z"));
+    let tbs = encode(0x30, &concat_owned(&tbs_items, 4, &encode(0x30, &validity)));
+    let short_lived = encode(0x30, &concat_owned(&cert_items, 0, &tbs));
+    assert!(Certificate::parse(&short_lived).unwrap().not_after < IN_2041);
+
+    let chain = secc_chain();
+    let policy = Policy::iso2(Profile::SeccCertificate);
+    assert!(validate(&refs(&chain), &[&short_lived], policy, IN_2030).is_ok());
+    assert_eq!(
+        validate(&refs(&chain), &[&short_lived], policy, IN_2041),
+        Err(ChainError::NoTrustAnchor),
+    );
+    assert!(validate(&refs(&chain), &[&original], policy, IN_2041).is_ok());
+}
+
+/// \[V2G2-910\], \[V2G2-886\]: validity periods are checked, against the time
+/// the caller gives and to the second — no tolerance is added on the caller's
+/// behalf, so the accuracy of the caller's clock is the one that applies.
+#[test]
+fn a_validity_period_is_checked_to_the_second_given() {
+    let chain = [der("expired"), der("sub2"), der("sub1")];
+    let root = der("root");
+    let policy = Policy::iso2(Profile::SeccCertificate);
+    let leaf = Certificate::parse(&chain[0]).unwrap();
+    assert!(validate(&refs(&chain), &[&root], policy, leaf.not_after).is_ok());
+    assert_eq!(
+        validate(&refs(&chain), &[&root], policy, leaf.not_after + 1),
+        Err(ChainError::Expired { index: 0 }),
+    );
+    assert!(validate(&refs(&chain), &[&root], policy, leaf.not_before).is_ok());
+    assert_eq!(
+        validate(&refs(&chain), &[&root], policy, leaf.not_before - 1),
+        Err(ChainError::NotYetValid { index: 0 }),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ISO 15118-20 Amd 1 — tests/fixtures/pki/amd1, minted by
 // `scripts/make-test-pki.sh amd1` under roots of their own
@@ -509,27 +605,49 @@ fn amd1(name: &str) -> Vec<u8> {
     der(&format!("amd1/{name}"))
 }
 
-/// The baseline: a chain whose every window nests inside its issuer's is valid
-/// under both generations' rules, and the anchor it reached says where it came
-/// from.
+/// The baseline: a chain whose every window nests inside its issuer's is valid,
+/// and the anchor it reached says where it came from.
 #[test]
-fn a_nested_chain_validates_under_both_rules_and_names_its_anchor() {
+fn a_nested_chain_validates_and_names_its_anchor() {
     let chain = [amd1("leaf"), amd1("sub")];
     let root = amd1("root-a");
     let anchors = [TrustAnchor::private(&root, "Amd1 test store")];
-    for policy in [Policy::iso2(Profile::SeccCertificate), Policy::iso20(Profile::SeccCertificate)]
-    {
-        let path = pki::validate(
-            &refs(&chain),
-            &TrustAnchors::new(&anchors),
-            policy,
-            &Evidence::none(),
-            IN_2030,
-            &Backend,
+    let path = pki::validate(
+        &refs(&chain),
+        &TrustAnchors::new(&anchors),
+        Policy::iso20(Profile::SeccCertificate),
+        &Evidence::none(),
+        IN_2030,
+        &Backend,
+    )
+    .expect("a nested secp521r1 chain");
+    assert_eq!(path.anchor_source, "Amd1 test store");
+}
+
+/// \[V2G2-006\]: -2 signs with ECDSA over secp256r1 and SHA-256 only, so
+/// under its rules a secp521r1 chain is refused by name — every certificate in
+/// it, the leaf first — while the same chain is a -20 one.
+#[test]
+fn under_iso2_a_chain_on_another_curve_is_refused() {
+    let chain = [amd1("leaf"), amd1("sub")];
+    let root = amd1("root-a");
+    assert_eq!(Certificate::parse(&chain[0]).unwrap().curve, Curve::P521);
+    assert_eq!(
+        validate(&refs(&chain), &[&root], Policy::iso2(Profile::SeccCertificate), IN_2030),
+        Err(ChainError::AlgorithmNotAllowed { index: 0 }),
+    );
+    assert!(
+        validate(&refs(&chain), &[&root], Policy::iso20(Profile::SeccCertificate), IN_2030).is_ok()
+    );
+    assert!(
+        validate(
+            &refs(&secc_chain()),
+            &[&der("root")],
+            Policy::iso2(Profile::SeccCertificate),
+            IN_2030
         )
-        .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
-        assert_eq!(path.anchor_source, "Amd1 test store");
-    }
+        .is_ok()
+    );
 }
 
 /// \[V2G20-3000\]/\[V2G20-3001\]: a certificate is valid only within its
@@ -544,10 +662,6 @@ fn under_iso20_a_leaf_that_outlives_its_issuer_is_refused() {
         validate(&refs(&chain), &[&root], Policy::iso20(Profile::SeccCertificate), IN_2030),
         Err(ChainError::OutlivesIssuer { index: 0 }),
     );
-    // -2 has no such rule, and a -2 chain is not refused for it.
-    assert!(
-        validate(&refs(&chain), &[&root], Policy::iso2(Profile::SeccCertificate), IN_2030).is_ok()
-    );
 }
 
 /// The same rule on the link to the anchor. A sub-CA that outlives the root
@@ -561,14 +675,11 @@ fn under_iso20_a_sub_ca_that_outlives_the_anchor_is_refused_by_name() {
         validate(&refs(&chain), &[&root], Policy::iso20(Profile::SeccCertificate), IN_2030),
         Err(ChainError::OutlivesIssuer { index: 1 }),
     );
-    assert!(
-        validate(&refs(&chain), &[&root], Policy::iso2(Profile::SeccCertificate), IN_2030).is_ok()
-    );
 }
 
 /// ISO 15118-20 Amd 1: at most 1 600 bytes. The fixture is the valid leaf with
-/// a non-critical comment the parser skips, so it parses and validates under
-/// -2 — and under -20 it is refused before parsing, naming its size.
+/// a non-critical comment the parser skips, so it parses — and under -20 it is
+/// refused before parsing, naming its size.
 #[test]
 fn under_iso20_a_certificate_over_1600_bytes_is_refused_before_parsing() {
     let chain = [amd1("oversize"), amd1("sub")];
@@ -579,9 +690,7 @@ fn under_iso20_a_certificate_over_1600_bytes_is_refused_before_parsing() {
         validate(&refs(&chain), &[&root], Policy::iso20(Profile::SeccCertificate), IN_2030),
         Err(ChainError::TooLarge { index: 0, len }),
     );
-    assert!(
-        validate(&refs(&chain), &[&root], Policy::iso2(Profile::SeccCertificate), IN_2030).is_ok()
-    );
+    assert!(Certificate::parse(&chain[0]).is_ok());
     // Before parsing means before *anything*: a size that fails is refused even
     // when the bytes are not a certificate at all.
     let junk = vec![0u8; pki::ISO20_MAX_CERTIFICATE_LEN + 1];
@@ -603,16 +712,13 @@ fn a_cross_certificate_reaches_an_anchor_from_another_ecosystem() {
     let set = TrustAnchors::new(&anchors);
 
     let cross = [amd1("leaf-b"), amd1("sub-b"), amd1("cross-b")];
-    for policy in [Policy::iso2(Profile::SeccCertificate), Policy::iso20(Profile::SeccCertificate)]
-    {
-        let path = pki::validate(&refs(&cross), &set, policy, &Evidence::none(), IN_2030, &Backend)
-            .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
-        assert_eq!(path.anchor, Certificate::parse(&root_a).unwrap());
-        assert_eq!(path.anchor_source, "ecosystem A");
-    }
+    let policy = Policy::iso20(Profile::SeccCertificate);
+    let path = pki::validate(&refs(&cross), &set, policy, &Evidence::none(), IN_2030, &Backend)
+        .expect("through the cross-certificate");
+    assert_eq!(path.anchor, Certificate::parse(&root_a).unwrap());
+    assert_eq!(path.anchor_source, "ecosystem A");
 
     let plain = [amd1("leaf-b"), amd1("sub-b")];
-    let policy = Policy::iso20(Profile::SeccCertificate);
     assert_eq!(
         pki::validate(&refs(&plain), &set, policy, &Evidence::none(), IN_2030, &Backend),
         Err(ChainError::NoTrustAnchor),

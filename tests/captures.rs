@@ -17,11 +17,16 @@
 //! Per message: decode, and re-encode to the identical bytes. Per -2 Plug &
 //! Charge `AuthorizationReq`: the signature verifies against the contract key
 //! the same stream's `PaymentDetailsReq` carried and the challenge its
-//! `PaymentDetailsRes` issued. A DIN SPEC 70121 session is counted as an
-//! expected decline — this crate recognises it in the handshake and has no
-//! message set for it.
+//! `PaymentDetailsRes` issued. A DIN SPEC 70121 session replays like the
+//! others, through the `din` message set, and is counted apart.
 
-#![cfg(all(feature = "std", feature = "iso2", feature = "iso20", feature = "pnc-rustcrypto"))]
+#![cfg(all(
+    feature = "std",
+    feature = "iso2",
+    feature = "iso20",
+    feature = "din",
+    feature = "pnc-rustcrypto"
+))]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -30,7 +35,7 @@ use std::path::{Path, PathBuf};
 use iso15118::Protocol;
 use iso15118::exi::{ExiDocument, ValueCoding};
 use iso15118::iso2::BodyChoice;
-use iso15118::message::{Message, MessageError};
+use iso15118::message::Message;
 use iso15118::pnc::GenChallenge;
 use iso15118::pnc::pki::Certificate;
 use iso15118::pnc::rustcrypto::{Sha2, VerifyingKey};
@@ -50,7 +55,7 @@ struct Tally {
     /// Messages whose bytes differ when re-encoded with string-table
     /// references — the coding a deployed peer cannot read.
     referenced_differs: usize,
-    declined: usize,
+    din: usize,
     authorizations: usize,
     verified: usize,
 }
@@ -179,22 +184,22 @@ fn replay(stream: &Path, tally: &mut Tally, failures: &mut String) -> Result<(),
         let at = format!("{} {side} frame {index}", stream.display());
         let message = match Message::decode(protocol, *payload_type, payload) {
             Ok(m) => m,
-            Err(MessageError::NoCodec { .. }) if protocol == Some(Protocol::Din70121) => {
-                tally.declined += 1;
-                continue;
-            }
             Err(e) => {
                 let _ = writeln!(failures, "{at}: decode: {e:?}");
                 continue;
             }
         };
         tally.messages += 1;
+        if matches!(message, Message::Din(_)) {
+            tally.din += 1;
+        }
 
         // The coding the field cannot read: if this ever matched the captured
         // bytes everywhere, the replay could not tell the regression apart.
         let referenced = match &message {
             Message::Iso2(m) => m.to_vec_with(ValueCoding::Referenced).ok(),
             Message::Iso20(m) => m.to_vec_with(ValueCoding::Referenced).ok(),
+            Message::Din(m) => m.to_vec_with(ValueCoding::Referenced).ok(),
             _ => None,
         };
         if referenced.is_some_and(|bytes| bytes != *payload) {
@@ -275,11 +280,11 @@ fn every_captured_message_decodes_re_encodes_and_verifies() {
             }
         }
         eprintln!(
-            "{:<62} {:>5} messages {:>5} identical {:>4} declined {:>2}/{:<2} signatures",
+            "{:<62} {:>5} messages {:>5} identical {:>4} DIN {:>2}/{:<2} signatures",
             capture.file_name().unwrap_or_default().to_string_lossy(),
             tally.messages,
             tally.reencoded,
-            tally.declined,
+            tally.din,
             tally.verified,
             tally.authorizations,
         );
@@ -287,15 +292,15 @@ fn every_captured_message_decodes_re_encodes_and_verifies() {
         total.messages += tally.messages;
         total.reencoded += tally.reencoded;
         total.referenced_differs += tally.referenced_differs;
-        total.declined += tally.declined;
+        total.din += tally.din;
         total.authorizations += tally.authorizations;
         total.verified += tally.verified;
     }
     eprintln!(
-        "total: {} messages decoded, {} re-encoded byte-identical, {} DIN frames declined by name, {}/{} Plug & Charge authorizations verify, {} non-V2G stream(s) skipped",
+        "total: {} messages decoded, {} re-encoded byte-identical, {} of them DIN, {}/{} Plug & Charge authorizations verify, {} non-V2G stream(s) skipped",
         total.messages,
         total.reencoded,
-        total.declined,
+        total.din,
         total.verified,
         total.authorizations,
         total.foreign_streams

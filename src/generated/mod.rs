@@ -25,3 +25,9 @@ pub mod iso2;
 #[cfg_attr(docsrs, doc(cfg(feature = "iso20-common")))]
 /// ISO 15118-20 message sets, one module per schema set.
 pub mod iso20;
+
+#[cfg(feature = "din")]
+#[cfg_attr(docsrs, doc(cfg(feature = "din")))]
+/// DIN SPEC 70121 message set: the `urn:din:70121:2012` schemas, one
+/// `V2G_Message` root over a body choice, as -2's.
+pub mod din;

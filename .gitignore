@@ -59,3 +59,7 @@ fuzz/seeds/**/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0
 fuzz/artifacts
 fuzz/coverage
 fuzz/Cargo.lock
+
+# Bug reports and feature requests for other projects, written here and
+# filed there; deleted once each is resolved.
+FEEDBACK_*.md

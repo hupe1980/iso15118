@@ -695,7 +695,10 @@ enum Signer<'r> {
 /// Finds the certificate that signed the response and checks it may have.
 ///
 /// Of RFC 6960 §4.2.2.2's three signers, two are accepted: the issuing CA and a
-/// responder it certified directly. A locally trusted responder is not.
+/// responder it certified directly — the two NOTE 21 to \[V2G20-1008\] names.
+/// A locally trusted responder is not. A delegate is found only in the
+/// response's `certs` \[V2G20-1008\]; the rest of the responder's chain there
+/// is the issuer the path has already validated, and is not read.
 fn signer<'r>(
     basic: &Basic<'r>,
     issuer: &Certificate<'_>,

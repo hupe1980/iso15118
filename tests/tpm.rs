@@ -104,3 +104,97 @@ fn the_certificate_selects_the_method() {
     assert!(!tpm::applies(&plain));
     assert_eq!(tpm::tpm_info(&plain).unwrap(), None);
 }
+
+/// \[V2G20-2516\]: `TPMStorageKey` is the storage key in uncompressed form,
+/// X ‖ Y — 132 bytes, base64. The SA's ECDH runs against exactly that point;
+/// the same key with its `04` prefix, or compressed, is not one.
+#[test]
+fn the_storage_key_is_the_uncompressed_point_and_nothing_else() {
+    let der = fixture("p521-tpm-oem.der");
+    let decoded = tpm::tpm_info(&Certificate::parse(&der).unwrap()).unwrap().unwrap();
+    assert_eq!(decoded.storage_key.as_slice(), fixture("tpm-storage-key.bin"));
+
+    let mut prefixed = vec![0x04];
+    prefixed.extend(fixture("tpm-storage-key.bin"));
+    let same = base64(&prefixed[1..]);
+    let mut cert = Certificate::parse(&der).unwrap();
+    cert.tpm_storage_key = Some(same.as_bytes());
+    assert_eq!(tpm::tpm_info(&cert).unwrap(), Some(decoded));
+    for wrong in [base64(&prefixed), base64(&prefixed[..67])] {
+        let mut cert = Certificate::parse(&der).unwrap();
+        cert.tpm_storage_key = Some(wrong.as_bytes());
+        assert!(matches!(tpm::tpm_info(&cert), Err(PncError::BadEnvelope { .. })));
+    }
+}
+
+/// \[V2G20-2517\]: a `TpmPolicyDigest` seals the contract key to the policy —
+/// it becomes the key's `authPolicy`, bytes in the order the certificate
+/// gives them — and without one the key is not sealed to any. A digest that is
+/// not 64 bytes, or one without a storage key, is refused.
+#[test]
+fn the_policy_digest_seals_the_key_to_the_policy() {
+    let sealed = sealed();
+    let contract = fixture("tpm-contract-public.bin");
+    let policy: [u8; 64] = fixture("tpm-policy-digest.bin").try_into().unwrap();
+    let inputs = |policy: Option<&[u8; 64]>| {
+        tpm::import_inputs(&contract, policy, &sealed.encrypted_private_key, &sealed.dh_public_key)
+            .unwrap()
+            .public
+    };
+    let with = inputs(Some(&policy));
+    assert_eq!(with, fixture("tpm-object-public.bin"));
+    assert!(with.windows(64).any(|w| w == policy));
+    let without = inputs(None);
+    assert!(!without.windows(64).any(|w| w == policy));
+
+    let der = fixture("p521-tpm-oem.der");
+    let short = base64(&policy[..63]);
+    let mut cert = Certificate::parse(&der).unwrap();
+    cert.tpm_policy_digest = Some(short.as_bytes());
+    assert!(matches!(tpm::tpm_info(&cert), Err(PncError::BadEnvelope { .. })));
+    let mut cert = Certificate::parse(&der).unwrap();
+    cert.tpm_storage_key = None;
+    assert!(matches!(tpm::tpm_info(&cert), Err(PncError::BadEnvelope { .. })));
+}
+
+/// \[V2G20-2520\]: the SA's ephemeral key travels as `DHPublicKey`, the
+/// uncompressed secp521r1 point `04 ‖ X ‖ Y`, and reaches `TPM2_Import` as
+/// that point's coordinates.
+#[test]
+fn the_ephemeral_key_is_sent_as_an_uncompressed_point() {
+    let ephemeral = AgreementKey::p521(&fixture("tpm-ephemeral-private.bin")).unwrap();
+    let sealed = sealed();
+    assert_eq!(sealed.dh_public_key, ephemeral.public_key());
+    assert_eq!((sealed.dh_public_key.len(), sealed.dh_public_key[0]), (133, 0x04));
+    let inputs = tpm::import_inputs(
+        &fixture("tpm-contract-public.bin"),
+        None,
+        &sealed.encrypted_private_key,
+        &sealed.dh_public_key,
+    )
+    .unwrap();
+    let (x, y) = sealed.dh_public_key[1..].split_at(66);
+    let mut seed = vec![0x00, 0x88, 0x00, 0x42];
+    seed.extend_from_slice(x);
+    seed.extend_from_slice(&[0x00, 0x42]);
+    seed.extend_from_slice(y);
+    assert_eq!(inputs.in_sym_seed, seed);
+}
+
+/// RFC 4648 base64, padded — how the certificate carries both values.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n =
+            chunk.iter().enumerate().fold(0u32, |acc, (i, &b)| acc | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 0x3F) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}

@@ -56,7 +56,8 @@ certificates \[V2G2-927\] and may sign leaves directly \[V2G2-868\].
 what Amd 1's public text states: the size bound, checked before parsing
 (`ChainError::TooLarge`), and a certificate valid only within its issuer's
 validity \[V2G20-3000\] (`ChainError::OutlivesIssuer`). `Policy::iso2` keeps
-ISO 15118-2's rules exactly.
+ISO 15118-2's rules exactly: a certificate anywhere in the path that is not
+secp256r1 signed with `ecdsa-with-SHA256` is `ChainError::AlgorithmNotAllowed`.
 
 ## The profile is a parameter
 
@@ -72,7 +73,13 @@ right root and `Domain Component` a validity condition, so the caller names the
 profile:
 
 - SECC certificate: `digitalSignature` and `Domain Component` `"CPO"`.
-- Contract certificate: `digitalSignature` and `nonRepudiation`.
+- Contract certificate: `digitalSignature` and `nonRepudiation`; under
+  `Policy::iso2` also `keyAgreement`, since -2's `CertificateUpdate` does its
+  ECDH with the contract key \[V2G2-822\].
+- OEM provisioning certificate: `digitalSignature` and `keyAgreement`
+  \[V2G2-822\]\[V2G20-822\]. Hubject's published test pool omits
+  `keyAgreement` on its OEM provisioning leaves, so it validates only under
+  `Profile::Unchecked`.
 - Every leaf is `CA = false` \[V2G2-867\].
 
 ## Trust anchors and chain selection

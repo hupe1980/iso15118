@@ -233,3 +233,82 @@ fn the_cited_requirement_count() {
         "cited requirements",
     );
 }
+
+/// Every requirement cited in `src/` outside test code, and every one cited by a
+/// test, for one generation's prefix — classified as
+/// `scripts/requirement-coverage.sh` classifies them: a file's test code starts
+/// at its first `#[cfg(test)]`, and everything under `tests/` is test code.
+fn citations(prefix: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).expect("read dir").flatten() {
+                walk(&entry.path(), out);
+            }
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            out.push(path.to_path_buf());
+        }
+    }
+    fn ids(text: &str, prefix: &str, out: &mut BTreeSet<String>) {
+        let mut rest = text;
+        while let Some(at) = rest.find(prefix) {
+            rest = &rest[at + prefix.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                out.insert(digits);
+            }
+        }
+    }
+    let (mut implemented, mut tested) = (BTreeSet::new(), BTreeSet::new());
+    let mut files = Vec::new();
+    walk(&root().join("src"), &mut files);
+    for file in files.iter().filter(|f| !f.starts_with(root().join("src/generated"))) {
+        let source = fs::read_to_string(file).expect("read source");
+        let (code, test_code) =
+            source.split_at(source.find("#[cfg(test)]").unwrap_or(source.len()));
+        ids(code, prefix, &mut implemented);
+        ids(test_code, prefix, &mut tested);
+    }
+    let mut files = Vec::new();
+    walk(&root().join("tests"), &mut files);
+    for file in files {
+        ids(&fs::read_to_string(file).expect("read test"), prefix, &mut tested);
+    }
+    (implemented, tested)
+}
+
+/// A requirement cited where the code implements it is a claim; a test naming
+/// it is what keeps the claim checked. None may be cited in `src/` alone.
+#[test]
+fn every_implemented_requirement_is_named_by_a_test() {
+    let mut untested = Vec::new();
+    let mut counts = Vec::new();
+    for prefix in ["V2G2-", "V2G20-"] {
+        let (implemented, tested) = citations(prefix);
+        untested.extend(implemented.difference(&tested).map(|id| format!("{prefix}{id}")));
+        counts.push(implemented.len());
+    }
+    assert!(
+        untested.is_empty(),
+        "cited in src/ but named by no test ({}): {}",
+        untested.len(),
+        untested.join(" ")
+    );
+    check(
+        &[Claim {
+            file: "site/content/docs/verification.md",
+            before: "every one of the ",
+            after: " ISO 15118-2 requirements",
+        }],
+        counts[0],
+        "-2 requirements cited in src/",
+    );
+    check(
+        &[Claim {
+            file: "site/content/docs/verification.md",
+            before: "ISO 15118-2 requirements and ",
+            after: " ISO 15118-20 ones",
+        }],
+        counts[1],
+        "-20 requirements cited in src/",
+    );
+}

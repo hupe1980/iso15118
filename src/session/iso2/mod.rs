@@ -308,6 +308,49 @@ impl Phase {
     }
 }
 
+/// Whether `message` is a `ChargingStatusRes` or `CurrentDemandRes` that sets
+/// `ReceiptRequired` — one of the two response fields the ordering graph
+/// reads; see [`Sequencer::receipt_required`].
+#[must_use]
+pub fn receipt_required(message: &crate::message::Message) -> bool {
+    use crate::iso2::BodyChoice as B;
+    let crate::message::Message::Iso2(doc) = message else { return false };
+    let crate::iso2::Document::V2GMessage(m) = &**doc else { return false };
+    match &m.body.choice {
+        Some(B::ChargingStatusRes(res)) => res.receipt_required == Some(true),
+        Some(B::CurrentDemandRes(res)) => res.receipt_required == Some(true),
+        _ => false,
+    }
+}
+
+/// Whether `message` is a response with `EVSEProcessing = Ongoing` — the other
+/// response field the ordering graph reads; see
+/// [`Sequencer::processing_ongoing`].
+#[must_use]
+pub fn processing_ongoing(message: &crate::message::Message) -> bool {
+    use crate::iso2::{BodyChoice as B, EVSEProcessing::Ongoing};
+    let crate::message::Message::Iso2(doc) = message else { return false };
+    let crate::iso2::Document::V2GMessage(m) = &**doc else { return false };
+    match &m.body.choice {
+        Some(B::AuthorizationRes(res)) => res.evse_processing == Ongoing,
+        Some(B::ChargeParameterDiscoveryRes(res)) => res.evse_processing == Ongoing,
+        Some(B::CableCheckRes(res)) => res.evse_processing == Ongoing,
+        _ => false,
+    }
+}
+
+/// A request the session owes before any other but `SessionStopReq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum Owed {
+    /// `ChargeParameterDiscoveryReq`, after `PowerDeliveryReq(Renegotiate)`.
+    Parameters,
+    /// `MeteringReceiptReq`, after `ReceiptRequired = true`.
+    Receipt,
+    /// The request just answered `EVSEProcessing = Ongoing`, again.
+    Repeat,
+}
+
 /// Whether the session is charging over AC or DC — the fork that decides
 /// whether cable check, pre-charge and welding detection happen at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -352,6 +395,11 @@ pub struct Sequencer {
     payment: Option<PaymentOption>,
     /// Set by a `PowerDeliveryReq(Renegotiate)`.
     renegotiated: bool,
+    /// The last accepted request was a `MeteringReceiptReq`.
+    receipted: bool,
+    /// The one request the next must be, bar a stop; cleared by the next
+    /// accepted request.
+    owed: Option<Owed>,
     /// Set once a `FAILED_*` response has gone past, after which the only
     /// request left is `SessionStopReq`.
     failed: bool,
@@ -373,6 +421,8 @@ impl Sequencer {
             transfer: None,
             payment: None,
             renegotiated: false,
+            receipted: false,
+            owed: None,
             failed: false,
         }
     }
@@ -398,6 +448,41 @@ impl Sequencer {
     #[must_use]
     pub const fn is_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Records that a `ChargingStatusRes` or `CurrentDemandRes` with
+    /// `ReceiptRequired = true` has gone past, after which the next request is
+    /// `MeteringReceiptReq` \[V2G2-577\], \[V2G2-795\] — or the
+    /// `SessionStopReq` that abandons the session.
+    ///
+    /// Only a contract session in the charge loop owes one: the receipt is
+    /// signed with the contract key \[V2G2-903\], so asking an externally
+    /// identified session for it is the station's error, and is ignored here
+    /// rather than leaving that session nothing it can send.
+    ///
+    /// Without it — `ReceiptRequired` false or absent — the loop carries on
+    /// and no receipt is taken \[V2G2-575\], \[V2G2-593\].
+    ///
+    /// The session drivers call this for you, through
+    /// [`Flow::responded`](super::Flow::responded).
+    pub fn receipt_required(&mut self) {
+        if self.phase == Phase::Charging && self.payment == Some(PaymentOption::Contract) {
+            self.owed = Some(Owed::Receipt);
+        }
+    }
+
+    /// Records that a response with `EVSEProcessing = Ongoing` has gone past —
+    /// `AuthorizationRes`, `ChargeParameterDiscoveryRes` or `CableCheckRes` —
+    /// after which the next request repeats the one just answered
+    /// \[V2G2-688\], or stops the session. `Finished` leaves the graph's
+    /// ordinary next steps open \[V2G2-573\], \[V2G2-582\].
+    ///
+    /// The session drivers call this for you, through
+    /// [`Flow::responded`](super::Flow::responded).
+    pub fn processing_ongoing(&mut self) {
+        if matches!(self.phase, Phase::Authorized | Phase::ChargeParameters | Phase::CableCheck) {
+            self.owed = Some(Owed::Repeat);
+        }
     }
 
     /// Where the session is.
@@ -462,6 +547,12 @@ impl Sequencer {
             Request::ChargeParameterDiscovery(mode) => self.transfer = Some(mode.into()),
             _ => {}
         }
+        self.receipted = request == Request::MeteringReceipt;
+        // Whatever was owed, this request was it (or the stop).
+        self.owed = match request {
+            Request::PowerDelivery(ChargeProgress::Renegotiate) => Some(Owed::Parameters),
+            _ => None,
+        };
         // Coming *back* to parameter discovery from the charge loop, or from a
         // charge whose power has been stopped, is a renegotiation whichever
         // request got us here — `PowerDeliveryReq(Renegotiate)` \[V2G2-813\],
@@ -508,12 +599,28 @@ impl Sequencer {
     ///
     /// This is the whole of the ISO 15118-2 flow. Read it as: "in this phase,
     /// these requests are legal, and each goes here".
+    fn next_phase(&self, request: Request) -> Option<Phase> {
+        let next = self.graph(request)?;
+        let owed = match self.owed {
+            None => true,
+            // \[V2G2-813\]: a renegotiation brings new parameters first.
+            Some(Owed::Parameters) => matches!(request, Request::ChargeParameterDiscovery(_)),
+            // \[V2G2-577\], \[V2G2-795\]: the receipt the station asked for.
+            Some(Owed::Receipt) => matches!(request, Request::MeteringReceipt),
+            // \[V2G2-688\]: while the station is still processing, the request
+            // it answered again — the one that moves nothing forward.
+            Some(Owed::Repeat) => next == self.phase,
+        };
+        (owed || matches!(request, Request::SessionStop(_))).then_some(next)
+    }
+
+    /// [`Sequencer::next_phase`] before the response-driven constraint.
     #[allow(
         clippy::match_same_arms,
         reason = "one arm per ordering rule; merging them by target phase would \
                   hide which rule is which"
     )]
-    fn next_phase(&self, request: Request) -> Option<Phase> {
+    fn graph(&self, request: Request) -> Option<Phase> {
         use ChargeProgress as P;
         use Phase as F;
         use Request as R;
@@ -583,6 +690,8 @@ impl Sequencer {
 
             // ...and so does charge parameter discovery.
             (F::ChargeParameters, R::ChargeParameterDiscovery(_)) => F::ChargeParameters,
+            // \[V2G2-582\]: a DC `ChargeParameterDiscoveryRes` is followed by
+            // `CableCheckReq`.
             (F::ChargeParameters, R::CableCheck) if dc => F::CableCheck,
             // AC has no isolation test and no pre-charge, so power follows the
             // parameters directly. DC has both — but only once. A renegotiation
@@ -590,6 +699,8 @@ impl Sequencer {
             // the battery's voltage, so repeating the cable check would be
             // asking a charging vehicle to prove its cable is not connected.
             // Refusing `PowerDelivery` here is what deadlocks DC renegotiation.
+            // \[V2G2-573\]: an AC `ChargeParameterDiscoveryRes` is followed by
+            // `PowerDeliveryReq`.
             (F::ChargeParameters, R::PowerDelivery(P::Start)) if !dc || self.renegotiated => {
                 F::Charging
             }
@@ -610,7 +721,9 @@ impl Sequencer {
             // the station's own error, and answering it is not possible.
             (F::Charging, R::ChargingStatus) if !dc => F::Charging,
             (F::Charging, R::CurrentDemand) if dc => F::Charging,
-            (F::Charging, R::MeteringReceipt) if contract => F::Charging,
+            // Only when asked for: `ReceiptRequired` false leaves the loop and
+            // `PowerDeliveryReq` \[V2G2-575\], \[V2G2-593\].
+            (F::Charging, R::MeteringReceipt) if self.owed == Some(Owed::Receipt) => F::Charging,
             // Renegotiation goes back for new parameters without dropping the
             // session — a tariff change, or the EV revising its target.
             (F::Charging, R::PowerDelivery(P::Renegotiate)) => F::ChargeParameters,
@@ -621,10 +734,14 @@ impl Sequencer {
             // new schedule, with the contactors still closed. \[V2G2-601\]
             // names it alongside welding detection and the session stop, and
             // refusing it is what strands a DC vehicle that wanted to carry on.
+            // AC has no such door: \[V2G2-568\] leaves `SessionStopReq` as the
+            // only request after an AC `PowerDeliveryReq(Stop)`.
             (F::PowerStopped, R::ChargeParameterDiscovery(_)) if dc => F::ChargeParameters,
             // ...and \[V2G2-797\] allows the same jump straight out of the
-            // charge loop, once a metering receipt has been acknowledged.
-            (F::Charging, R::ChargeParameterDiscovery(_)) if dc && contract => F::ChargeParameters,
+            // charge loop — directly after the metering receipt, and not before.
+            (F::Charging, R::ChargeParameterDiscovery(_)) if dc && contract && self.receipted => {
+                F::ChargeParameters
+            }
 
             // DC checks for welded contactors before anyone touches the cable.
             (F::PowerStopped, R::WeldingDetection) if dc => F::WeldingDetection,
@@ -754,6 +871,9 @@ mod tests {
             Request::WeldingDetection,
             Request::SessionStop(ChargingSession::Terminate),
         ] {
+            if r == Request::MeteringReceipt {
+                s.receipt_required();
+            }
             s.accept(r).unwrap_or_else(|e| panic!("{r:?}: {e}"));
         }
         assert!(s.is_finished());
@@ -810,6 +930,8 @@ mod tests {
         assert!(!s.permits(Request::MeteringReceipt), "there is no contract to sign against");
     }
 
+    /// \[V2G2-305\] has the vehicle ask for a new schedule from the charge
+    /// loop, and this is how it asks.
     #[test]
     fn renegotiation_returns_to_charge_parameter_discovery() {
         let mut s = up_to_authorized(EIM);
@@ -939,7 +1061,8 @@ mod tests {
         assert!(s.is_paused(), "a pause keeps the session id for a later resume");
     }
 
-    /// \[V2G2-634\], \[V2G2-635\]: Plug & Charge is not available without TLS.
+    /// \[V2G2-634\], \[V2G2-635\]: Plug & Charge is not available without TLS,
+    /// and \[V2G2-633\] leaves such a session external identification.
     ///
     /// The contract certificate chain, the signature over the authorization and
     /// the EMAID all hang off this one selection, so refusing it is where the
@@ -1079,16 +1202,39 @@ mod tests {
             Request::PreCharge,
             Request::PowerDelivery(ChargeProgress::Start),
             Request::CurrentDemand,
-            Request::MeteringReceipt,
         ] {
             s.accept(r).unwrap();
         }
+        s.receipt_required();
+        s.accept(Request::MeteringReceipt).unwrap();
         assert_eq!(
             s.accept(Request::ChargeParameterDiscovery(DC)).unwrap(),
             Phase::ChargeParameters
         );
         assert!(s.has_renegotiated());
         s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+    }
+
+    /// \[V2G2-797\] opens `ChargeParameterDiscoveryReq` only after a
+    /// `MeteringReceiptRes`: straight out of `CurrentDemand`, or one
+    /// `CurrentDemand` after the receipt, it is out of sequence.
+    #[test]
+    fn dc_renegotiates_from_the_charge_loop_only_right_after_a_receipt() {
+        let mut s = up_to_authorized(PNC);
+        for r in [
+            Request::ChargeParameterDiscovery(DC),
+            Request::CableCheck,
+            Request::PreCharge,
+            Request::PowerDelivery(ChargeProgress::Start),
+            Request::CurrentDemand,
+        ] {
+            s.accept(r).unwrap();
+        }
+        assert!(!s.permits(Request::ChargeParameterDiscovery(DC)), "no receipt yet");
+        s.receipt_required();
+        s.accept(Request::MeteringReceipt).unwrap();
+        s.accept(Request::CurrentDemand).unwrap();
+        assert!(!s.permits(Request::ChargeParameterDiscovery(DC)), "the receipt is behind us");
     }
 
     /// \[V2G2-554\], \[V2G2-557\] and \[V2G2-558\] leave `PaymentDetailsReq` as
@@ -1173,5 +1319,190 @@ mod tests {
             Request::SessionStop(ChargingSession::Terminate).response_timeout(),
             t::MSG_TIMEOUT_DEFAULT
         );
+    }
+
+    /// \[V2G2-436\]: `V2G_EVCC_Msg_Timeout` depends on the request, by
+    /// Table 109.
+    #[test]
+    fn every_request_has_its_table_109_response_timeout() {
+        use crate::session::Millis;
+        let five = [
+            Request::ServiceDetail,
+            Request::PaymentDetails,
+            Request::PowerDelivery(ChargeProgress::Start),
+            Request::CertificateInstallation,
+            Request::CertificateUpdate,
+        ];
+        let two = [
+            Request::SessionSetup,
+            Request::ServiceDiscovery,
+            Request::PaymentServiceSelection(EIM),
+            Request::Authorization,
+            Request::ChargeParameterDiscovery(AC),
+            Request::ChargingStatus,
+            Request::MeteringReceipt,
+            Request::CableCheck,
+            Request::PreCharge,
+            Request::WeldingDetection,
+            Request::SessionStop(ChargingSession::Terminate),
+        ];
+        for r in five {
+            assert_eq!(r.response_timeout(), Millis::from_secs(5), "{r:?}");
+        }
+        for r in two {
+            assert_eq!(r.response_timeout(), Millis::from_secs(2), "{r:?}");
+        }
+        assert_eq!(Request::CurrentDemand.response_timeout(), Millis::from_millis(250));
+    }
+
+    /// \[V2G2-568\]: after an AC `PowerDeliveryReq(Stop)` the next request is
+    /// `SessionStopReq`.
+    #[test]
+    fn ac_power_stop_leaves_only_session_stop() {
+        let mut s = up_to_authorized(EIM);
+        s.accept(Request::ChargeParameterDiscovery(AC)).unwrap();
+        s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+        s.accept(Request::PowerDelivery(ChargeProgress::Stop)).unwrap();
+        for r in [
+            Request::ChargingStatus,
+            Request::ChargeParameterDiscovery(AC),
+            Request::PowerDelivery(ChargeProgress::Start),
+            Request::WeldingDetection,
+        ] {
+            assert!(!s.permits(r), "{r:?} after an AC stop");
+        }
+        s.accept(Request::SessionStop(ChargingSession::Terminate)).unwrap();
+    }
+
+    /// \[V2G2-582\]: after the first DC `ChargeParameterDiscoveryRes` the next
+    /// request is `CableCheckReq` (or the discovery again, while the station
+    /// is still processing).
+    #[test]
+    fn dc_parameters_are_followed_by_the_cable_check() {
+        let mut s = up_to_authorized(EIM);
+        s.accept(Request::ChargeParameterDiscovery(DC)).unwrap();
+        for r in [
+            Request::PreCharge,
+            Request::PowerDelivery(ChargeProgress::Start),
+            Request::CurrentDemand,
+        ] {
+            assert!(!s.permits(r), "{r:?} before the cable check");
+        }
+        assert!(s.permits(Request::ChargeParameterDiscovery(DC)));
+        assert_eq!(s.accept(Request::CableCheck).unwrap(), Phase::CableCheck);
+    }
+
+    /// \[V2G2-813\]: after `PowerDeliveryReq(Renegotiate)` the next request is
+    /// `ChargeParameterDiscoveryReq` — power may not restart on the old
+    /// parameters.
+    #[test]
+    fn a_renegotiation_must_bring_new_parameters() {
+        for (mode, run_loop) in [(AC, Request::ChargingStatus), (DC, Request::CurrentDemand)] {
+            let mut s = up_to_authorized(EIM);
+            s.accept(Request::ChargeParameterDiscovery(mode)).unwrap();
+            if mode == DC {
+                s.accept(Request::CableCheck).unwrap();
+                s.accept(Request::PreCharge).unwrap();
+            }
+            s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+            s.accept(run_loop).unwrap();
+            s.accept(Request::PowerDelivery(ChargeProgress::Renegotiate)).unwrap();
+            for r in [run_loop, Request::PowerDelivery(ChargeProgress::Start), Request::CableCheck]
+            {
+                assert!(!s.permits(r), "{mode:?}: {r:?} before the new parameters");
+            }
+            s.accept(Request::ChargeParameterDiscovery(mode)).unwrap();
+            s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+        }
+    }
+
+    /// \[V2G2-577\] (AC) and \[V2G2-795\] (DC): a charge-loop response with
+    /// `ReceiptRequired = true` leaves `MeteringReceiptReq` as the next
+    /// request; once it is in, the loop carries on.
+    #[test]
+    fn a_required_receipt_comes_next() {
+        for (mode, run_loop) in [(AC, Request::ChargingStatus), (DC, Request::CurrentDemand)] {
+            let mut s = up_to_authorized(PNC);
+            s.accept(Request::ChargeParameterDiscovery(mode)).unwrap();
+            if mode == DC {
+                s.accept(Request::CableCheck).unwrap();
+                s.accept(Request::PreCharge).unwrap();
+            }
+            s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+            s.accept(run_loop).unwrap();
+            s.receipt_required();
+            for r in [run_loop, Request::PowerDelivery(ChargeProgress::Stop)] {
+                assert!(!s.permits(r), "{mode:?}: {r:?} before the receipt");
+            }
+            assert!(s.permits(Request::SessionStop(ChargingSession::Terminate)));
+            s.accept(Request::MeteringReceipt).unwrap();
+            s.accept(run_loop).unwrap();
+            s.accept(Request::PowerDelivery(ChargeProgress::Stop)).unwrap();
+        }
+    }
+
+    /// \[V2G2-903\]: a metering receipt is signed with the contract key, so a
+    /// session that sent none can neither send one nor owe one.
+    #[test]
+    fn an_externally_identified_session_owes_no_receipt() {
+        let mut s = up_to_authorized(EIM);
+        s.accept(Request::ChargeParameterDiscovery(AC)).unwrap();
+        s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+        s.receipt_required();
+        assert!(!s.permits(Request::MeteringReceipt));
+        s.accept(Request::ChargingStatus).unwrap();
+    }
+
+    /// \[V2G2-575\] (AC) and \[V2G2-593\] (DC): without `ReceiptRequired`
+    /// the loop carries on, and a receipt nobody asked for is out of sequence.
+    #[test]
+    fn no_receipt_is_taken_unless_asked_for() {
+        for (mode, run_loop) in [(AC, Request::ChargingStatus), (DC, Request::CurrentDemand)] {
+            let mut s = up_to_authorized(PNC);
+            s.accept(Request::ChargeParameterDiscovery(mode)).unwrap();
+            if mode == DC {
+                s.accept(Request::CableCheck).unwrap();
+                s.accept(Request::PreCharge).unwrap();
+            }
+            s.accept(Request::PowerDelivery(ChargeProgress::Start)).unwrap();
+            s.accept(run_loop).unwrap();
+            assert!(!s.permits(Request::MeteringReceipt), "{mode:?}");
+            assert!(s.permits(run_loop));
+            assert!(s.permits(Request::PowerDelivery(ChargeProgress::Stop)));
+        }
+    }
+
+    /// \[V2G2-688\]: `EVSEProcessing = Ongoing` leaves the same request as
+    /// the next one; `Finished` opens the way on, to `PowerDeliveryReq` on AC
+    /// \[V2G2-573\].
+    #[test]
+    fn an_ongoing_answer_is_followed_by_the_same_request() {
+        let mut s = up_to_authorized(EIM);
+        s.accept(Request::ChargeParameterDiscovery(AC)).unwrap();
+        s.processing_ongoing();
+        let start = Request::PowerDelivery(ChargeProgress::Start);
+        assert!(!s.permits(start), "the schedule is not ready");
+        assert!(s.permits(Request::SessionStop(ChargingSession::Terminate)));
+        s.accept(Request::ChargeParameterDiscovery(AC)).unwrap();
+        // This one was answered `Finished`.
+        assert_eq!(s.accept(start).unwrap(), Phase::Charging);
+
+        // The same for authorization and the DC cable check.
+        let mut s = run(&[
+            Request::SessionSetup,
+            Request::ServiceDiscovery,
+            Request::PaymentServiceSelection(EIM),
+            Request::Authorization,
+        ])
+        .unwrap();
+        s.processing_ongoing();
+        assert!(!s.permits(Request::ChargeParameterDiscovery(DC)));
+        s.accept(Request::Authorization).unwrap();
+        s.accept(Request::ChargeParameterDiscovery(DC)).unwrap();
+        s.accept(Request::CableCheck).unwrap();
+        s.processing_ongoing();
+        assert!(!s.permits(Request::PreCharge));
+        s.accept(Request::CableCheck).unwrap();
+        s.accept(Request::PreCharge).unwrap();
     }
 }

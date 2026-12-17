@@ -150,7 +150,8 @@ fn a_field_that_is_not_the_right_length_is_refused_outright() {
     );
 }
 
-/// The sender's half, which is the secondary actor's.
+/// The sender's half, which is the secondary actor's \[V2G2-815\]: the IV
+/// goes in the 16 most significant bytes.
 ///
 /// Note what this does **not** claim: the ephemeral private key is not in the
 /// fixtures — only its public point is, because only that is on the wire — so
@@ -183,6 +184,43 @@ fn sealing_and_opening_are_the_two_halves_of_one_exchange() {
     )
     .expect("open what we sealed");
     assert_eq!(opened, contract_key);
+}
+
+/// \[V2G2-815\], \[V2G2-817\]: the field is the IV in its 16 most significant
+/// bytes, then AES-128-CBC of the private key under the ECDH session key —
+/// decrypted here block by block with nothing but that key and that IV, the
+/// fixture OpenSSL sealed gives the contract key. The IV read from anywhere
+/// else does not.
+#[test]
+fn the_iv_leads_and_the_rest_is_aes_128_cbc_under_the_session_key() {
+    use iso15118::pnc::envelope::iso2::Aes128Cbc as _;
+
+    let field = fixture("envelope");
+    let shared = receiver().agree(&fixture("dh-public-key")).expect("ECDH");
+    let key = envelope::session_key(&shared, &Sha2).unwrap();
+    let (iv, ciphertext) = field.split_at(IV_LEN);
+    let iv: [u8; IV_LEN] = iv.try_into().unwrap();
+    assert_eq!(Aes128.decrypt(&key, &iv, ciphertext).unwrap(), fixture("contract-key"));
+
+    let tail: [u8; IV_LEN] = field[PRIVATE_KEY_LEN..].try_into().unwrap();
+    assert_ne!(
+        Aes128.decrypt(&key, &tail, &field[..PRIVATE_KEY_LEN]).unwrap(),
+        fixture("contract-key")
+    );
+    // The IV changes the first block only, so a wrong one is a wrong key.
+    let mut wrong_iv = field.clone();
+    wrong_iv[0] ^= 0x01;
+    assert_eq!(
+        envelope::open(
+            &wrong_iv,
+            &fixture("dh-public-key"),
+            &fixture("contract-public"),
+            &receiver(),
+            &Sha2,
+            &Aes128,
+        ),
+        Err(PncError::KeyMismatch),
+    );
 }
 
 /// The session key is the part with the most ways to be quietly wrong, so it

@@ -299,6 +299,10 @@ impl Response {
     /// | TLS | plaintext \[V2G2-627\] | TLS \[V2G2-626\] | TLS |
     /// | plaintext | plaintext | plaintext | TLS |
     ///
+    /// Total over every request and policy: an SDP server answers *any*
+    /// discovery request \[V2G2-144\], so there is no input it may meet with
+    /// silence.
+    ///
     /// The transport is echoed \[V2G2-625\]: a TCP request is answered TCP.
     /// Table 16 defines UDP and no profile selects it, so echoing is the
     /// generalisation rather than a second rule — and a station that cannot
@@ -475,8 +479,9 @@ pub enum Event {
     },
     /// A *second*, different, perfectly usable answer arrived.
     ///
-    /// One V2G link has one SECC on it, answering from one address
-    /// \[V2G2-144\]. Two different endpoints is somebody else on the segment
+    /// One V2G link has one SECC on it, and it answers every request
+    /// \[V2G2-144\] — so the same answer twice is a repeated request being
+    /// answered, and two different endpoints is somebody else on the segment
     /// answering as well.
     ///
     /// This is the half of SDP spoofing [`Refused`](Event::Refused) cannot
@@ -870,6 +875,40 @@ mod answering_tests {
         assert!(answer.satisfies(&Request::PLAIN));
     }
 
+    /// \[V2G2-144\]: a station answers *every* request — a vehicle's
+    /// retransmission included — and the vehicle takes the repeated, identical
+    /// answer for what it is rather than for a second station.
+    #[test]
+    fn every_request_is_answered_and_a_repeated_answer_is_not_a_conflict() {
+        use super::{Discovery, Event};
+        use crate::session::{Instant, Millis};
+
+        let mut vehicle = Discovery::new(Request::TLS);
+        vehicle.start(Instant::ZERO);
+        let first = vehicle.poll_transmit().expect("a request");
+        // No answer in time: the vehicle asks again.
+        let later = Instant::ZERO + Millis::from_millis(250);
+        vehicle.handle_timeout(later);
+        let second = vehicle.poll_transmit().expect("a retransmission");
+        assert_eq!(vehicle.attempts(), 2);
+
+        for frame in [first, second] {
+            let request = Request::from_frame(&frame).expect("a request frame");
+            // Every pairing of request and policy has an answer.
+            for policy in [TlsPolicy::Unsupported, TlsPolicy::Supported, TlsPolicy::Required] {
+                let _ = Response::answering(request, STATION, 15118, policy);
+            }
+            let answer = Response::answering(request, STATION, 15118, TlsPolicy::Supported);
+            let mut out = [0u8; 64];
+            let n = answer.write_frame(&mut out, false).unwrap();
+            vehicle.handle_datagram(later, &out[..n]).unwrap();
+        }
+        assert!(
+            matches!(vehicle.poll_event(), Some(Event::Found(found)) if found.address == STATION)
+        );
+        assert_eq!(vehicle.poll_event(), None, "the second answer is the first one, repeated");
+    }
+
     /// A station answers on the link it is on, and a vehicle refuses anything
     /// else by default — so the constructor has to make the common case right.
     #[test]
@@ -1041,6 +1080,27 @@ mod tests {
         assert_eq!(d.poll_event(), Some(Event::GaveUp { attempts: 3 }));
         assert!(d.is_finished());
         assert_eq!(d.poll_timeout(), None, "nothing more is pending");
+    }
+
+    /// \[V2G2-161\]: with no answer, discovery stops after at most fifty
+    /// consecutive requests — by default, with no ceiling configured.
+    #[test]
+    fn unanswered_discovery_stops_after_fifty_requests() {
+        use crate::session::Instant;
+
+        assert_eq!(crate::session::timers::sdp::MAX_REQUESTS, 50);
+        let mut d = Discovery::new(Request::TLS);
+        let mut now = Instant::ZERO;
+        d.start(now);
+        let mut sent = 0;
+        while !d.is_finished() {
+            sent += usize::from(d.poll_transmit().is_some());
+            now = d.poll_timeout().expect("a deadline until it gives up");
+            d.handle_timeout(now);
+        }
+        assert_eq!(sent, 50);
+        assert_eq!(d.poll_transmit(), None);
+        assert_eq!(d.poll_event(), Some(Event::GaveUp { attempts: 50 }));
     }
 
     #[test]

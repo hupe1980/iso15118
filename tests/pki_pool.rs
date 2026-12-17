@@ -27,7 +27,9 @@
 
 use std::path::PathBuf;
 
-use iso15118::pnc::pki::{self, ChainError, Evidence, Policy, Profile, TrustAnchor, TrustAnchors};
+use iso15118::pnc::pki::{
+    self, ChainError, Evidence, KeyUsage, Policy, Profile, TrustAnchor, TrustAnchors,
+};
 use iso15118::pnc::rustcrypto::Backend;
 
 /// Inside every certificate's window: the leaves run 2018-11-05 → 2022-11-05,
@@ -110,9 +112,17 @@ fn load(dir: &std::path::Path) -> Pool {
     }
 }
 
-/// All ten OEM provisioning leaves validate to Hubject's V2G Root under -2's
-/// rules and the profile Table F.5 gives them; -20's rules refuse them, because
-/// the pool is secp256r1 and ISO 15118-20 has no secp256r1 profile (Annex B).
+/// All ten OEM provisioning leaves verify to Hubject's V2G Root under -2's
+/// rules: signatures, validity windows and the path, with the leaf's own
+/// profile left to the caller (`Profile::Unchecked`). -20's rules refuse them,
+/// because the pool is secp256r1 and ISO 15118-20 has no secp256r1 profile
+/// (Annex B).
+///
+/// Table F.5's profile refuses every one of them, deliberately: their
+/// `KeyUsage` is `digitalSignature, keyEncipherment`, without the
+/// `keyAgreement` that \[V2G2-822\] requires of every OEM provisioning
+/// certificate and has every party enforce. Hubject's published test pool
+/// diverges from the standard there; this crate does not follow it.
 #[test]
 fn every_published_provisioning_leaf_validates_to_the_real_v2g_root() {
     let Some(dir) = pool("every_published_provisioning_leaf_validates_to_the_real_v2g_root") else {
@@ -124,23 +134,33 @@ fn every_published_provisioning_leaf_validates_to_the_real_v2g_root() {
 
     for (name, leaf) in &pool.leaves {
         let chain: [&[u8]; 3] = [leaf, &pool.sub2, &pool.sub1];
-        // Hubject's pool is a secp256r1 (ISO 15118-2) PKI; ISO 15118-20 has no
-        // secp256r1 profile (Annex B), so its rules refuse it by name.
-        let iso20 = Policy::iso20(Profile::OemProvisioningCertificate);
+        let iso20 = Policy::iso20(Profile::Unchecked);
         assert_eq!(
             pki::validate(&chain, &anchors, iso20, &Evidence::none(), IN_2020, &Backend),
             Err(ChainError::AlgorithmNotAllowed { index: 0 }),
             "{name}"
         );
-        let policy = Policy::iso2(Profile::OemProvisioningCertificate);
-        let path = pki::validate(&chain, &anchors, policy, &Evidence::none(), IN_2020, &Backend)
+        let path = pki::validate(&chain, &anchors, UNCHECKED, &Evidence::none(), IN_2020, &Backend)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         // [V2G2-933]: the provisioning certificate's Common Name is its CertID.
         assert_eq!(path.subject_common_name(), Some(name.as_str()));
         assert_eq!(path.anchor_source, "Hubject openPlugnCharge V2G Root");
+
+        let usage = pki::Certificate::parse(leaf).unwrap().key_usage.expect("KeyUsage");
+        assert!(!usage.contains(KeyUsage::KEY_AGREEMENT), "{name} now carries keyAgreement");
+        let oem = Policy::iso2(Profile::OemProvisioningCertificate);
+        assert_eq!(
+            pki::validate(&chain, &anchors, oem, &Evidence::none(), IN_2020, &Backend),
+            Err(ChainError::Profile { wanted: "the KeyUsage bits its profile requires" }),
+            "{name}"
+        );
     }
     assert_eq!(pool.leaves.len(), 10);
 }
+
+/// Path validation without the leaf profile, which the published leaves fail
+/// (see above).
+const UNCHECKED: Policy = Policy::iso2(Profile::Unchecked);
 
 /// The same chains are refused when they should be — so the positive test above
 /// cannot be passing because nothing is checked.
@@ -150,7 +170,7 @@ fn the_published_chain_is_refused_when_it_should_be() {
     let pool = load(&dir);
     let anchors = [TrustAnchor::public(&pool.root, "Hubject")];
     let anchors = TrustAnchors::new(&anchors);
-    let policy = Policy::iso2(Profile::OemProvisioningCertificate);
+    let policy = UNCHECKED;
     let (_, leaf) = &pool.leaves[0];
 
     // After the leaves expired.

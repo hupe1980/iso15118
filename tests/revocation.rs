@@ -14,8 +14,8 @@
 
 use iso15118::pnc::pki::{
     self, CertId, CertIdError, Certificate, ChainError, Environment, Evidence, EvidenceError,
-    HashAlgorithm, Hasher, Policy, Profile, Reason, Source, Standing, TrustAnchor, TrustAnchors,
-    Unknown, Validated, VerifyWith,
+    HashAlgorithm, Hasher, KeyUsage, Policy, Profile, Reason, Source, Standing, TrustAnchor,
+    TrustAnchors, Unknown, Validated, VerifyWith,
 };
 use iso15118::pnc::rustcrypto::Backend;
 use iso15118::pnc::{PncError, Suite};
@@ -145,10 +145,12 @@ fn iso2_public_missing_sub_ca_status_is_refused() {
 }
 
 /// \[V2G2-872\]/\[V2G2-873\]: a private environment staples nothing, and needs
-/// nothing.
+/// nothing — the -2 chain that needs its Sub-CAs' status under a public root
+/// needs none under the same root configured as private.
 #[test]
 fn iso2_private_needs_no_status() {
-    assert!(check(&PE, "pe/root", Private, ISO2_SECC, &[], &[]).is_ok());
+    let standing = check(&R2_SECC, "r2/root", Private, ISO2_SECC, &[], &[]).unwrap();
+    assert!(standing.iter().all(|s| *s == Standing::Unknown(Unknown::NoEvidence)));
 }
 
 /// \[V2G20-1240\]/\[V2G20-2416\]: under -20 every certificate the station sent,
@@ -242,6 +244,93 @@ fn a_responder_without_ocsp_signing_is_not_authorised() {
         check(&R2_SECC, "r2/root", Public, ISO2_SECC, &["r2/sub2-rogue", "r2/sub1-good"], &[]),
         Err(rejected(1, EvidenceError::ResponderNotAuthorized))
     );
+}
+
+/// \[V2G20-1008\]: a response the issuing CA did not sign carries its
+/// responder's certificate, and is believed only with it. `r2/sub2-good` is
+/// signed by Sub-CA 1's delegated responder and carries its certificate; the
+/// same response with `certs` removed — the signed part untouched — names a
+/// responder nobody can check.
+#[test]
+fn a_delegated_response_without_its_responder_certificate_is_refused() {
+    let with = der("r2/sub2-good");
+    let without = without_certs(&with);
+    assert!(without.len() < with.len());
+    let chain: Vec<Vec<u8>> = R2_SECC.iter().map(|n| der(n)).collect();
+    let (sub1, root) = (der("r2/sub1-good"), der("r2/root"));
+    let at = |ocsp: &[u8]| {
+        run(&refs(&chain), &root, Public, ISO2_SECC, &[ocsp, &sub1], &[], now(), &Backend)
+            .map(|_| ())
+    };
+    assert_eq!(at(&with), Ok(()));
+    assert_eq!(at(&without), Err(rejected(1, EvidenceError::ResponderIdMismatch)));
+}
+
+/// `OCSPResponse` with the `certs` field of its `BasicOCSPResponse` removed.
+fn without_certs(response: &[u8]) -> Vec<u8> {
+    fn tlv(der: &[u8]) -> (u8, &[u8], usize) {
+        let (len, head) = if der[1] < 0x80 {
+            (usize::from(der[1]), 2)
+        } else {
+            let n = usize::from(der[1] & 0x7F);
+            (der[2..2 + n].iter().fold(0, |acc, &b| acc << 8 | usize::from(b)), 2 + n)
+        };
+        (der[0], &der[head..head + len], head + len)
+    }
+    fn encode(tag: u8, contents: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(contents.len()).expect("a response under 64 KiB");
+        let [high, low] = len.to_be_bytes();
+        let mut out = vec![tag];
+        match len {
+            0..0x80 => out.push(low),
+            0x80..=0xFF => out.extend([0x81, low]),
+            _ => out.extend([0x82, high, low]),
+        }
+        out.extend_from_slice(contents);
+        out
+    }
+    let (_, outer, _) = tlv(response);
+    let (_, _, status_len) = tlv(outer);
+    let (_, explicit, _) = tlv(&outer[status_len..]);
+    let (_, bytes, _) = tlv(explicit);
+    let (_, _, oid_len) = tlv(bytes);
+    let (_, octets, _) = tlv(&bytes[oid_len..]);
+    let (_, basic, _) = tlv(octets);
+    let mut kept = Vec::new();
+    let mut rest = basic;
+    while !rest.is_empty() {
+        let (tag, _, len) = tlv(rest);
+        if tag != 0xA0 {
+            kept.extend_from_slice(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    let basic = encode(0x30, &kept);
+    let mut bytes_seq = bytes[..oid_len].to_vec();
+    bytes_seq.extend(encode(0x04, &basic));
+    let mut outer_seq = outer[..status_len].to_vec();
+    outer_seq.extend(encode(0xA0, &encode(0x30, &bytes_seq)));
+    encode(0x30, &outer_seq)
+}
+
+/// \[V2G2-649\]: a stapled response lasts a week — the fixtures' `nextUpdate`
+/// is seven days after `thisUpdate` — so the station refreshes it at least that
+/// often, with the request built here, byte for byte OpenSSL's.
+#[test]
+fn a_stapled_response_is_refreshed_within_a_week() {
+    let evidence = ["r2/sub2-good", "r2/sub1-good"];
+    let minted = now() - HOUR;
+    assert!(
+        check_at(&R2_SECC, "r2/root", Public, ISO2_SECC, &evidence, &[], minted + 6 * DAY).is_ok()
+    );
+    assert_eq!(
+        check_at(&R2_SECC, "r2/root", Public, ISO2_SECC, &evidence, &[], minted + 7 * DAY + HOUR),
+        Err(rejected(1, EvidenceError::Stale))
+    );
+    let (sub2, sub1) = (der("r2/sub2"), der("r2/sub1"));
+    let (sub2, sub1) = (Certificate::parse(&sub2).unwrap(), Certificate::parse(&sub1).unwrap());
+    let refresh = CertId::of(&sub2, &sub1, HashAlgorithm::Sha1, &Backend).unwrap().to_request();
+    assert_eq!(refresh, der("r2/request-sub2-sha1"));
 }
 
 /// \[V2G20-2414\]: a response whose signature does not verify fails the chain.
@@ -349,8 +438,10 @@ fn unreadable_evidence_is_refused() {
 // US2 — the station knows whether a contract was withdrawn
 // ---------------------------------------------------------------------------
 
-/// \[V2G2-693\], \[V2G20-2214\]: a CRL listing the contract certificate refuses
-/// it, with the code each generation prescribes.
+/// \[V2G2-693\], \[V2G2-695\], \[V2G20-2214\]: a CRL listing the contract
+/// certificate refuses it, with the code each generation prescribes —
+/// `FAILED_CertificateRevoked` under -2, in `AuthorizationRes` and
+/// `CertificateUpdateRes` alike.
 #[test]
 fn a_crl_listing_the_contract_leaf_refuses_it() {
     let error =
@@ -367,6 +458,54 @@ fn a_crl_listing_the_contract_leaf_refuses_it() {
     assert_eq!(
         iso15118::pnc::iso20::response_code(&error),
         iso15118::iso20::common::ResponseCode::WARNINGCertificateRevoked
+    );
+}
+
+/// \[V2G20-1412\]: a certificate in the chain shown revoked — by an OCSP
+/// response or by a CRL, a Sub-CA as much as the leaf — answers
+/// `WARNING_CertificateRevoked`.
+#[test]
+fn a_revoked_certificate_anywhere_in_the_chain_answers_certificate_revoked() {
+    use iso15118::iso20::common::ResponseCode;
+    let by_ocsp =
+        check(&R2_SECC, "r2/root", Public, ISO2_SECC, &["r2/sub2-revoked", "r2/sub1-good"], &[])
+            .unwrap_err();
+    let by_crl = check(&R2_CONTRACT, "r2/root", Public, ISO2_CONTRACT, &[], &["r2/crl-sub1-sub2"])
+        .unwrap_err();
+    for error in [by_ocsp, by_crl] {
+        assert!(matches!(error, ChainError::Revoked { index: 1, .. }), "{error:?}");
+        assert_eq!(
+            iso15118::pnc::iso20::response_code(&error),
+            ResponseCode::WARNINGCertificateRevoked
+        );
+    }
+    assert_ne!(
+        iso15118::pnc::iso20::response_code(&ChainError::NoTrustAnchor),
+        ResponseCode::WARNINGCertificateRevoked
+    );
+}
+
+/// \[V2G2-822\]: under -2 the contract key is the static half of
+/// `CertificateUpdate`'s ECDH \[V2G2-821\], so a contract certificate without
+/// `keyAgreement` is refused; the same leaf is a contract certificate under
+/// -20's rules, where \[V2G20-822\] names only the OEM provisioning one.
+#[test]
+fn an_iso2_contract_certificate_needs_key_agreement() {
+    let without = ["r2/contract-sign", "r2/sub2", "r2/sub1"];
+    let usage = Certificate::parse(&der(without[0])).unwrap().key_usage.unwrap();
+    assert!(!usage.contains(KeyUsage::KEY_AGREEMENT));
+    assert_eq!(
+        check(&without, "r2/root", Private, ISO2_CONTRACT, &[], &[]),
+        Err(ChainError::Profile { wanted: "the KeyUsage bits its profile requires" })
+    );
+    assert!(check(&R2_CONTRACT, "r2/root", Private, ISO2_CONTRACT, &[], &[]).is_ok());
+    let leaf = der(without[0]);
+    let (sub2, sub1, root) = (der("r2/sub2"), der("r2/sub1"), der("r2/root"));
+    let iso20 = Policy::iso20(Profile::ContractCertificate);
+    assert_eq!(
+        run(&[&leaf, &sub2, &sub1], &root, Private, iso20, &[], &[], now(), &Backend).map(|_| ()),
+        Err(ChainError::AlgorithmNotAllowed { index: 0 }),
+        "the leaf profile is checked first: reaching -20's algorithm rule means its key usage passed"
     );
 }
 

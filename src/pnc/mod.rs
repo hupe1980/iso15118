@@ -369,7 +369,8 @@ pub(crate) fn check_suite(
     Ok(suite)
 }
 
-/// The three attributes \[V2G2-771\] forbids that the schema still carries.
+/// The three attributes \[V2G2-771\] and \[V2G20-771\] forbid that the schema
+/// still carries.
 ///
 /// The rest of that list is refused elsewhere and for a different reason:
 /// `HMACOutputLength` in [`check_suite`], and `KeyInfo` and `Object` by the
@@ -525,8 +526,8 @@ pub enum PncError {
         /// References the signature carries.
         references: usize,
     },
-    /// The signature uses a field \[V2G2-771\] forbids in a V2G message
-    /// header.
+    /// The signature uses a field \[V2G2-771\] (\[V2G20-771\]) forbids in a
+    /// V2G message header.
     ///
     /// `SignedInfo/@Id`, `Reference/@Type` and `SignatureValue/@Id` are on that
     /// list, alongside `HMACOutputLength`, `Object` and `KeyInfo`. The last two

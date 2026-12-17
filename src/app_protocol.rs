@@ -878,14 +878,18 @@ mod tests {
         assert_eq!(n.protocol, Protocol::Iso2);
     }
 
+    /// \[V2G2-172\]: nothing in common is `Failed_NoNegotiation`, and the
+    /// response names no schema id — a failure that carried one is refused.
     #[test]
     fn negotiation_fails_with_nothing_in_common() {
         let req = SupportedAppProtocolReq::advertising([Protocol::Iso20]);
         assert!(req.negotiate([Protocol::Din70121]).is_none());
-        assert_eq!(
-            SupportedAppProtocolRes::reject().response_code,
-            ResponseCode::FailedNoNegotiation
-        );
+        let res = SupportedAppProtocolRes::reject();
+        assert_eq!(res.response_code, ResponseCode::FailedNoNegotiation);
+        assert_eq!(res.schema_id, None);
+        assert!(res.validate().is_ok());
+        let named = SupportedAppProtocolRes { schema_id: Some(1), ..res };
+        assert!(named.validate().is_err(), "a failure may not name a protocol");
     }
 
     /// What a deployed vehicle actually sends. Josev's EVCC offers one
@@ -980,6 +984,8 @@ mod tests {
         assert!(req.negotiate([Protocol::Iso2]).is_none());
     }
 
+    /// \[V2G2-170\]: a differing minor version under a matching major is
+    /// confirmed, not refused.
     #[test]
     fn a_differing_minor_version_is_a_deviation_not_a_failure() {
         let mut entry = AppProtocol::for_protocol(Protocol::Iso2, 7, 1);

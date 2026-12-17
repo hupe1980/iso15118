@@ -165,8 +165,9 @@ impl Flow {
     /// Whether this build has the message set and ordering graph for
     /// `protocol`.
     ///
-    /// False for a generation whose feature is off, and for `Din70121`, whose
-    /// message set this crate does not implement at all.
+    /// False for a generation whose feature is off, and for `Din70121`: its
+    /// message set is behind `din`, but its ordering graph and timers come
+    /// from a text not read here, so no driver negotiates it.
     ///
     /// The role drivers ask this *before* the handshake, not after. A station
     /// that let a generation it cannot speak win the negotiation would decline
@@ -315,6 +316,36 @@ impl Flow {
         }
     }
 
+    /// Records the response that just went past, for the rules in which a
+    /// response decides the next request: a `FAILED_*` code leaves only
+    /// `SessionStopReq` ([`Flow::failed`]); in ISO 15118-2, a charge-loop
+    /// response with `ReceiptRequired = true` leaves `MeteringReceiptReq`
+    /// ([`iso2::Sequencer::receipt_required`]), and `EVSEProcessing = Ongoing`
+    /// leaves the same request again
+    /// ([`iso2::Sequencer::processing_ongoing`]).
+    ///
+    /// The session drivers call this for you; it is public because a caller
+    /// driving the sequencers directly needs it too.
+    pub fn responded(&mut self, response: &crate::message::Message) {
+        if response.outcome().is_some_and(crate::message::Outcome::is_failure) {
+            self.failed();
+            return;
+        }
+        match self {
+            #[cfg(feature = "iso2")]
+            Self::Iso2(s) => {
+                if iso2::receipt_required(response) {
+                    s.receipt_required();
+                }
+                if iso2::processing_ongoing(response) {
+                    s.processing_ongoing();
+                }
+            }
+            #[cfg(feature = "iso20-common")]
+            Self::Iso20(_) => {}
+        }
+    }
+
     /// True once a failure response has ended the session's forward progress.
     #[must_use]
     pub fn is_failed(&self) -> bool {
@@ -382,6 +413,18 @@ impl Flow {
             Some(budget) => budget,
             None => default,
         })
+    }
+
+    /// Whether the phase's loop budget runs from its first **request**.
+    ///
+    /// The DC safety phases count from the first `CableCheckReq` and
+    /// `PreChargeReq` \[V2G2-700\], \[V2G2-704\], \[V2G20-700\],
+    /// \[V2G20-704\]. Every other loop counts from the first response that
+    /// says `Ongoing` \[V2G2-710\], \[V2G2-712\]: a station that answers
+    /// `Finished` at once never starts it.
+    #[cfg(any(feature = "evcc", feature = "secc"))]
+    pub(crate) const fn loop_starts_at_request(&self) -> bool {
+        self.is_dc_safety_phase()
     }
 
     /// The isolation test and the pre-charge: loops whose budget is a safety

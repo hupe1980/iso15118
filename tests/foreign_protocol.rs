@@ -1,17 +1,16 @@
 //! Speaking a message set this crate does not have.
 //!
-//! DIN SPEC 70121 is the reason this file exists. Its schemas are not freely
-//! available, so its codec is not here and hand-transcribing it would produce
-//! exactly the thing this project exists to avoid — a wire format with no
-//! reference to check against. But a charge-point operator with a German DC
+//! DIN SPEC 70121 is the case in point. Its message set is here behind `din`,
+//! but its ordering graph and timers are not, and a build without `din` has no
+//! codec for it at all. Either way a charge-point operator with a German DC
 //! estate still has to talk to it, and everything *below* the message set is
 //! identical for every generation.
 //!
 //! So the claim the documentation makes is that a consumer can bring its own
-//! message set and keep the rest: V2GTP framing with its bounds, the
-//! `supportedAppProtocol` handshake, the spec timers. This test is that claim,
-//! executed. It stands in a two-byte pretend codec for DIN, because the point
-//! is the seam and not the schema.
+//! message set, or its own session engine, and keep the rest: V2GTP framing
+//! with its bounds, the `supportedAppProtocol` handshake, the spec timers.
+//! This test is that claim, executed. It stands in a two-byte pretend codec
+//! for DIN, because the point is the seam and not the schema.
 
 #![cfg(feature = "std")]
 
@@ -141,13 +140,20 @@ fn the_typed_path_reports_a_message_it_has_no_codec_for() {
     let mut typed = Connection::new();
     typed.set_protocol(Protocol::Din70121);
     typed.receive(&wire).unwrap();
-    assert!(
-        matches!(
-            typed.next_message(),
-            Err(ConnectionError::Message(iso15118::message::MessageError::NoCodec { .. }))
-        ),
-        "no DIN codec, and the crate says so rather than guessing or going quiet"
+    // Without `din` there is no codec, and the crate says so rather than
+    // guessing or going quiet. With it, the two pretend bytes are not DIN, and
+    // the decode error says that instead.
+    #[cfg(not(feature = "din"))]
+    let expected = matches!(
+        typed.next_message(),
+        Err(ConnectionError::Message(iso15118::message::MessageError::NoCodec { .. }))
     );
+    #[cfg(feature = "din")]
+    let expected = matches!(
+        typed.next_message(),
+        Err(ConnectionError::Message(iso15118::message::MessageError::Exi(_)))
+    );
+    assert!(expected, "a DIN session's own frame is reported, never skipped");
     assert_eq!(typed.ignored_frames(), 0, "this one is reported, not skipped");
 
     let mut raw = Connection::new();

@@ -1,10 +1,10 @@
 +++
 title = "Feature flags"
-description = "Every iso15118 feature flag, what it gates, and how to compile only the message sets and roles your target actually needs."
+description = "Every iso15118 feature flag — the ISO 15118-2, -20 and DIN SPEC 70121 message sets, roles, Plug & Charge — and how to compile only what your target needs."
 weight = 80
 +++
 
-Flags are additive and every one gates real code. There are nineteen flags besides `default`.
+Flags are additive and every one gates real code. There are twenty flags besides `default`.
 
 ```toml
 default = ["std", "iso2", "iso20", "sdp", "slac", "evcc", "secc", "pnc"]
@@ -41,6 +41,7 @@ A role driver appears only with at least one protocol generation enabled.
 | `iso20-acdp` | Automated connection device — the pantograph. |
 | `iso20-ac-der-iec` | ISO 15118-20 Amd 1 `AC_DER_IEC`: AC with distributed-energy-resource control, IEC grid codes (service id 10). Its own schema set — the AC messages as the DER schema extends them — so it does not need `iso20-ac`. |
 | `iso20-ac-der-sae` | The same for SAE grid codes (service id 11). |
+| `din` | **Unauthenticated: DIN runs without TLS, and its only identity, `EVCCID`, is replayable.** DIN SPEC 70121's message set, the DC-only predecessor deployed stations still offer as a fallback — `Message::Din` under `Protocol::Din70121`. Off by default; enable it to read or answer a DIN peer, never as the generation you prefer. |
 
 There is no `iso20-bpt` (the `BPT_*` types live inside AC and DC) and no
 `iso20-mcs` (MCS runs the DC message set). A pantograph session needs

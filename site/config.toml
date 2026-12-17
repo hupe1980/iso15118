@@ -7,7 +7,7 @@
 base_url = "https://hupe1980.github.io/iso15118"
 
 title = "iso15118"
-description = "ISO 15118 vehicle-to-grid communication in pure Rust. Sans-I/O, no_std-capable, EXI codec verified against the reference implementation, both sides of the plug."
+description = "ISO 15118 and DIN SPEC 70121 vehicle-to-grid communication in pure Rust. Sans-I/O, no_std-capable, EXI codec verified against the reference implementation, both sides of the plug."
 default_language = "en"
 author = "hupe1980"
 
@@ -60,8 +60,8 @@ tagline = "Vehicle-to-grid, from the ECU to the back end."
 # The front page's numbers. scripts/verify-grammars.sh and verify-messages.sh
 # check `grammars` and `messages`; tests/claims.rs checks `fuzz_targets`.
 [extra.numbers]
-messages = "166"
-grammars = "395"
+messages = "201"
+grammars = "476"
 features = "160"
 fuzz_targets = "12"
 

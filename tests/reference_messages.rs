@@ -22,7 +22,7 @@
 //! Without `ISO15118_VECTORS` the test reports that it was skipped, so a normal
 //! `cargo test` on a machine with no JDK and no schemas stays green.
 
-#![cfg(all(feature = "iso2", feature = "iso20"))]
+#![cfg(all(feature = "iso2", feature = "iso20", feature = "din"))]
 
 use std::path::{Path, PathBuf};
 
@@ -59,6 +59,7 @@ macro_rules! sets {
                 ("iso20_acdp", reencode::<iso15118::iso20::acdp::Document>),
                 ("iso20_ac_der_iec", reencode::<iso15118::iso20::ac_der_iec::Document>),
                 ("iso20_ac_der_sae", reencode::<iso15118::iso20::ac_der_sae::Document>),
+                ("din", reencode::<iso15118::din::Document>),
             ]
         }
 
@@ -78,6 +79,7 @@ macro_rules! sets {
                 ("iso20_acdp", f!(iso15118::iso20::acdp::Document)),
                 ("iso20_ac_der_iec", f!(iso15118::iso20::ac_der_iec::Document)),
                 ("iso20_ac_der_sae", f!(iso15118::iso20::ac_der_sae::Document)),
+                ("din", f!(iso15118::din::Document)),
             ]
         }
     };

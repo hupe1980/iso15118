@@ -246,8 +246,10 @@ pub trait VerifyWith {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Rules {
-    /// ISO 15118-2: Annex F as published in 2014. The 800-byte certificate
-    /// bound \[V2G2-010\] is the schema's, on the wire, and not repeated here.
+    /// ISO 15118-2: Annex F as published in 2014 — every certificate on
+    /// secp256r1, signed with `ecdsa-with-SHA256` \[V2G2-006\]. The 800-byte
+    /// certificate bound \[V2G2-010\] is the schema's, on the wire, and not
+    /// repeated here.
     Iso2,
     /// ISO 15118-20 with Amd 1:2026: certificates of at most
     /// [`ISO20_MAX_CERTIFICATE_LEN`] bytes, every certificate valid only within
@@ -427,11 +429,17 @@ pub enum Profile {
     /// A contract certificate — Table F.4, `Contract Cert`.
     ///
     /// `digitalSignature` and `nonRepudiation`: the second is what a metering
-    /// receipt is for. The `Common Name` is the `EMAID` \[V2G2-108\].
+    /// receipt is for. Under [`Rules::Iso2`] also `keyAgreement`: -2's
+    /// `CertificateUpdate` envelope does its ECDH with the current contract key
+    /// \[V2G2-821\], and \[V2G2-822\] has every party enforce the bit on every
+    /// contract certificate. The `Common Name` is the `EMAID` \[V2G2-108\].
     ContractCertificate,
     /// An OEM provisioning certificate — Table F.5, `OEM Prov. Cert`.
     ///
-    /// The `Common Name` is the `CertID` \[V2G2-933\].
+    /// `digitalSignature` and `keyAgreement`: its key is the static half of
+    /// the contract-key envelope's ECDH, and every party enforces the bit
+    /// \[V2G2-822\] \[V2G20-822\]. The `Common Name` is the `CertID`
+    /// \[V2G2-933\].
     OemProvisioningCertificate,
     /// A leaf whose profile the caller checks itself.
     ///
@@ -451,24 +459,28 @@ impl Profile {
         reason = "one arm per Annex F table; merging the ones that happen to \
                   agree today would hide which table each came from"
     )]
-    const fn required_key_usage(self) -> Option<KeyUsage> {
+    const fn required_key_usage(self, rules: Rules) -> Option<KeyUsage> {
         match self {
             Self::SeccCertificate => Some(KeyUsage::DIGITAL_SIGNATURE),
             // Table F.4 marks `digitalSignature`, `nonRepudiation`,
             // `keyEncipherment` and `keyAgreement` on the contract certificate.
-            // Only the first two are required *here*, and the reason is that
-            // this profile is about the certificate a vehicle **authorizes**
-            // with. `keyAgreement` is what \[V2G2-822\] needs for the
-            // `CertificateInstallation` envelope — which [`envelope`] does
-            // implement — but that bit belongs to the certificate doing the
-            // ECDH, and demanding it of every contract certificate presented
-            // for authorization would refuse certificates that work.
-            //
-            // [`envelope`]: crate::pnc::envelope
+            // Authorization uses the first two; under -2 the contract key is
+            // also the static half of `CertificateUpdate`'s ECDH, so
+            // `keyAgreement` is a validity condition \[V2G2-822\]. -20 names
+            // only the OEM provisioning certificate \[V2G20-822\].
             Self::ContractCertificate => {
-                Some(KeyUsage::DIGITAL_SIGNATURE.and(KeyUsage::NON_REPUDIATION))
+                let signing = KeyUsage::DIGITAL_SIGNATURE.and(KeyUsage::NON_REPUDIATION);
+                Some(match rules {
+                    Rules::Iso2 => signing.and(KeyUsage::KEY_AGREEMENT),
+                    Rules::Iso20 => signing,
+                })
             }
-            Self::OemProvisioningCertificate => Some(KeyUsage::DIGITAL_SIGNATURE),
+            // The OEM provisioning key does the envelope's ECDH, so
+            // `keyAgreement` is a validity condition \[V2G2-822\]
+            // \[V2G20-822\].
+            Self::OemProvisioningCertificate => {
+                Some(KeyUsage::DIGITAL_SIGNATURE.and(KeyUsage::KEY_AGREEMENT))
+            }
             Self::Unchecked => None,
         }
     }
@@ -485,14 +497,14 @@ impl Profile {
     }
 
     /// Checks a leaf against this profile.
-    fn check_leaf(self, leaf: &Certificate<'_>) -> Result<(), ChainError> {
+    fn check_leaf(self, leaf: &Certificate<'_>, rules: Rules) -> Result<(), ChainError> {
         // \[V2G2-867\]: "A V2G root shall not issue a leaf certificate", and
         // every Annex F leaf row is `CA = false`. A leaf that asserts `cA` is
         // asking to be treated as an issuer by anything that reads it next.
         if leaf.basic_constraints.is_some_and(|bc| bc.ca) {
             return Err(ChainError::Profile { wanted: "a leaf that is not a CA" });
         }
-        if let Some(wanted) = self.required_key_usage() {
+        if let Some(wanted) = self.required_key_usage(rules) {
             // Annex F marks `KeyUsage` critical in every profile, so a leaf
             // without one has not said what its key is for — which for a
             // profile that names required bits is a failure rather than a

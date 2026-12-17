@@ -138,7 +138,7 @@ openssl x509 -req -in secc.csr -CA sub2.pem -CAkey sub2.key -set_serial 4 \
     -extfile secc.cnf -extensions v3 -sha256 -not_before "$FROM" -not_after "$UNTIL" \
     -out secc.pem 2>/dev/null
 
-# --- Contract leaf (Table F.4): digitalSignature + nonRepudiation, CN=EMAID
+# --- Contract leaf (Table F.4): digitalSignature, nonRepudiation, keyAgreement, CN=EMAID
 key contract
 cat > contract.cnf <<'EOF'
 [req]
@@ -436,8 +436,11 @@ rv_key root;  rv_ca root.cnf "V2G Revocation Root Operator" "V2G Root CA" V2G; r
 rv_key sub1;  rv_ca sub1.cnf "V2G Revocation CPO" "CPO Sub-CA 1" - 1; rv_issue sub1 sub1.cnf root 2
 rv_key sub2;  rv_ca sub2.cnf "V2G Revocation CPO" "CPO Sub-CA 2" - 0; rv_issue sub2 sub2.cnf sub1 3
 rv_key secc;  rv_leaf secc.cnf "DE*REV*E00001" CPO digitalSignature; rv_issue secc secc.cnf sub2 4
-rv_key contract; rv_leaf contract.cnf "DE8AARV0000001" - digitalSignature,nonRepudiation
+rv_key contract; rv_leaf contract.cnf "DE8AARV0000001" - digitalSignature,nonRepudiation,keyAgreement
 rv_issue contract contract.cnf sub2 5
+# A contract leaf without keyAgreement, which [V2G2-822] makes invalid under -2.
+rv_key contract-sign; rv_leaf contract-sign.cnf "DE8AARV0000002" - digitalSignature,nonRepudiation
+rv_issue contract-sign contract-sign.cnf sub2 9
 rv_key ocsp-root; rv_signer ocsp-root.cnf "OCSP Signer for Root" eku; rv_issue ocsp-root ocsp-root.cnf root 6
 rv_key ocsp-sub1; rv_signer ocsp-sub1.cnf "OCSP Signer for Sub-CA 1" eku; rv_issue ocsp-sub1 ocsp-sub1.cnf sub1 7
 rv_key rogue-sub1; rv_signer rogue-sub1.cnf "Not an OCSP Signer"; rv_issue rogue-sub1 rogue-sub1.cnf sub1 8
@@ -466,7 +469,7 @@ rv_crl crl-sub2-stale sub2 "$STALE_UNTIL"
 rv_crl crl-sub2-unnumbered sub2 "$CRL_UNTIL" no
 : > index-sub1.txt; rv_revoke sub1 sub2 cACompromise
 rv_crl crl-sub1-sub2 sub1 "$CRL_UNTIL"
-for n in root sub1 sub2 secc contract ocsp-root ocsp-sub1 rogue-sub1; do
+for n in root sub1 sub2 secc contract contract-sign ocsp-root ocsp-sub1 rogue-sub1; do
     openssl x509 -in "$n.pem" -outform DER -out "$DEST/$n.der"
 done
 

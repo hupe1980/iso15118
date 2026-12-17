@@ -510,6 +510,31 @@ mod tests {
         assert_eq!(rest, &[] as &[u8]);
     }
 
+    /// \[V2G2-092\], \[V2G2-094\]: version and inverse version first, then
+    /// the payload type, then the payload length. A header wrong in several
+    /// fields is reported for the earliest, and an unknown type still leaves
+    /// the length to be checked.
+    #[test]
+    fn the_header_is_checked_version_then_type_then_length() {
+        // A bad version wins over a reserved type and an absurd length.
+        let bytes = [0x02, 0xFD, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(split_frame(&bytes, 64), Err(V2gtpError::UnsupportedVersion(0x02)));
+        let bytes = [0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            split_frame(&bytes, 64),
+            Err(V2gtpError::VersionMismatch { version: 0x01, inverse: 0x00 })
+        );
+        // With the version good, the type is classified before the length is
+        // looked at...
+        let bytes = [0x01, 0xFE, 0x80, 0x07, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(Header::decode(&bytes).unwrap().payload_type, PayloadType::Reserved(0x8007));
+        // ...and the length is still checked after it.
+        assert_eq!(
+            split_frame(&bytes, 64),
+            Err(V2gtpError::PayloadTooLarge { declared: u32::MAX, limit: 64 })
+        );
+    }
+
     #[test]
     fn a_short_buffer_is_incomplete_not_invalid() {
         assert_eq!(Header::decode(&[0x01, 0xFE, 0x80]), Err(V2gtpError::Incomplete));

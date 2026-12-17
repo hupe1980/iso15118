@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "How the iso15118 crate is put together: the EXI codec, the ISO 15118-2 and -20 message sets, session ordering, SLAC, discovery and Plug & Charge signatures."
+description = "How the iso15118 crate is put together: the EXI codec, the ISO 15118-2, -20 and DIN SPEC 70121 message sets, session ordering, SLAC, discovery and Plug & Charge signatures."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

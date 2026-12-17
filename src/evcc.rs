@@ -45,7 +45,7 @@ pub struct EvccConfig {
     /// honour it, so it is a real choice and not a formality — which is why
     /// this is an ordered set and the station's is not.
     ///
-    /// A generation this build has no message set for — `Din70121`, or `Iso20`
+    /// A generation this build has no session engine for — `Din70121`, or `Iso20`
     /// without the `iso20` feature — is not advertised at all, rather than
     /// advertised and then failed on. If that leaves nothing,
     /// [`Evcc::start`] refuses to open the session; see
@@ -147,9 +147,12 @@ pub enum Event {
     Response(Box<Message>),
     /// The response that just arrived carried a `FAILED_*` code.
     ///
-    /// Follows the [`Event::Response`] it refers to. The session is over bar
-    /// the formalities: send `SessionStopReq` — the ordering rules will refuse
-    /// anything else — and the charger's answer closes it.
+    /// Follows the [`Event::Response`] it refers to. Under ISO 15118-2 the
+    /// session is over bar the formalities: send `SessionStopReq` — the
+    /// ordering rules will refuse anything else — and the charger's answer
+    /// closes it. Under ISO 15118-20 there are no formalities: the vehicle
+    /// terminates the communication \[V2G20-2220\], and
+    /// [`Event::Closed`]`(`[`Close::Failed`]`)` follows at once.
     Failed,
     /// The session is over.
     Closed(Close),
@@ -159,15 +162,20 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Close {
-    /// `SessionStopRes` arrived.
+    /// `SessionStopRes` arrived for a `Terminate`: take the data link down
+    /// \[V2G2-717\].
     Normal,
     /// The session was paused rather than terminated, and may be resumed under
-    /// the same session id — [`Evcc::session_id`].
+    /// the same session id — [`Evcc::session_id`]. Pause the data link rather
+    /// than terminating it \[V2G2-718\].
     Paused,
     /// A timer expired.
     Timeout(Timer),
     /// The charger offered nothing in common.
     NoCommonProtocol,
+    /// An ISO 15118-20 response carried a `FAILED_*` code, which ends the
+    /// communication there \[V2G20-2220\]. Close the TLS connection.
+    Failed,
     /// The byte stream stopped being a V2G session.
     ///
     /// A framing fault, a payload the negotiated grammar will not decode, a
@@ -185,6 +193,7 @@ impl fmt::Display for Close {
             Self::Paused => f.write_str("paused"),
             Self::Timeout(t) => write!(f, "{} timer expired", t.name()),
             Self::NoCommonProtocol => f.write_str("no protocol in common"),
+            Self::Failed => f.write_str("the charger answered FAILED"),
             Self::Fatal => f.write_str("the byte stream is not a V2G session"),
         }
     }
@@ -216,6 +225,8 @@ pub struct Evcc {
     /// The flow phase the last request left the session in, so that entering a
     /// new one can start (or stop) that phase's loop budget.
     phase: Option<&'static str>,
+    /// A processing loop's budget, held until the first `Ongoing` starts it.
+    pending_loop: Option<Millis>,
     /// When the last response arrived, which is when
     /// `V2G_EVCC_Sequence_Performance_Time` starts running \[V2G2-485\].
     answered_at: Option<Instant>,
@@ -243,6 +254,7 @@ impl Evcc {
             outstanding: None,
             established: false,
             phase: None,
+            pending_loop: None,
             answered_at: None,
             sequence_budget: crate::session::timers::iso2::EVCC_SEQUENCE_PERFORMANCE_TIME,
             closed: false,
@@ -251,6 +263,13 @@ impl Evcc {
 
     /// Opens the session: queues `supportedAppProtocolReq` and starts the
     /// communication-setup timer.
+    ///
+    /// `now` is the instant the timer counts from. ISO 15118-2 counts from
+    /// the data link (D-LINK_READY, after SLAC) \[V2G2-446\], ISO 15118-20
+    /// from the TCP or TLS connection \[V2G20-2298\]. When both are
+    /// advertised, pass the data-link instant: that measures a -20 session
+    /// against the same budget from earlier, which only ever closes it
+    /// sooner, never later.
     ///
     /// Only the generations this build has a message set for are advertised.
     /// Offering one and then being unable to speak it wastes the single
@@ -422,9 +441,13 @@ impl Evcc {
             return;
         }
         self.phase = Some(phase);
+        self.timers.disarm(Timer::Ongoing);
+        self.pending_loop = None;
         match flow.loop_timeout(Role::Evcc, self.config.loop_budgets) {
-            Some(budget) => self.timers.arm(Timer::Ongoing, now, budget),
-            None => self.timers.disarm(Timer::Ongoing),
+            Some(budget) if flow.loop_starts_at_request() => {
+                self.timers.arm(Timer::Ongoing, now, budget);
+            }
+            budget => self.pending_loop = budget,
         }
     }
 
@@ -556,12 +579,31 @@ impl Evcc {
             _ => {}
         }
 
+        // `EVSEProcessing = Finished` ends the loop the budget was bounding, so
+        // the budget ends with it \[V2G2-703\], \[V2G2-711\]: the time the
+        // vehicle then takes over its next request is not the station's
+        // indecision.
+        // The first `Ongoing` starts it \[V2G2-710\], \[V2G20-710\].
+        match crate::session::timers::loop_finished(&message) {
+            Some(true) => {
+                self.timers.disarm(Timer::Ongoing);
+                self.pending_loop = None;
+            }
+            Some(false) => {
+                if let Some(budget) = self.pending_loop.take() {
+                    self.timers.arm(Timer::Ongoing, now, budget);
+                }
+            }
+            None => {}
+        }
+
         // A `FAILED_*` code ends the session: the only request left is
         // `SessionStopReq`, and the flow is told so before the application can
         // try to send anything else.
+        // A response asking for a metering receipt constrains it the same way.
         let failed = message.outcome().is_some_and(crate::message::Outcome::is_failure);
-        if failed && let Some(flow) = self.flow.as_mut() {
-            flow.failed();
+        if let Some(flow) = self.flow.as_mut() {
+            flow.responded(&message);
         }
 
         let close = self.flow.as_ref().and_then(|flow| {
@@ -578,11 +620,18 @@ impl Evcc {
         if let Some(why) = close {
             self.close(why);
         } else if failed {
-            // Not closed: the vehicle still owes a `SessionStopReq`, and
-            // `request` will refuse anything else. The event says so now so the
-            // application does not have to inspect thirty response types.
-            trace_close!("failure response; only SessionStopReq is left");
+            // The event says so now so the application does not have to
+            // inspect thirty response types.
             self.events.push_back(Event::Failed);
+            if self.conn.protocol() == Some(Protocol::Iso20) {
+                // \[V2G20-2220\]: -20 has the vehicle terminate the
+                // communication on a `FAILED*` code, with no stop to send.
+                self.close(Close::Failed);
+            } else {
+                // -2: not closed, the vehicle still owes a `SessionStopReq`,
+                // and `request` will refuse anything else.
+                trace_close!("failure response; only SessionStopReq is left");
+            }
         }
         Ok(())
     }

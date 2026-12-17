@@ -11,13 +11,13 @@
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <p class="eyebrow">ISO 15118-2 · ISO 15118-20 · ISO 15118-3</p>
+        <p class="eyebrow">ISO 15118-2 · ISO 15118-20 · ISO 15118-3 · DIN SPEC 70121</p>
         <h1>Vehicle-to-grid, from the ECU to the back end.</h1>
         <p class="lead">
           <strong>iso15118</strong> is the ISO 15118 protocol suite in pure Rust:
           a schema-informed EXI codec generated from the official schemas, both
-          generations' message sets including ISO 15118-20 Amd 1, SLAC and SECC
-          discovery, the V2G PKI, and sans-I/O session engines for the vehicle and
+          generations' message sets including ISO 15118-20 Amd 1, DIN SPEC 70121's
+          on request, SLAC and SECC discovery, the V2G PKI, and sans-I/O session engines for the vehicle and
           the charging station alike.
           No sockets, no clock, no async runtime — those are yours.
         </p>
@@ -142,8 +142,9 @@
               generation, shared by both roles. An ISO 15118-20 session speaks only
               the message set of the service it selected.</li>
           <li><strong>Including the rules about failing.</strong> A
-              <code>FAILED_*</code> response ends the session and leaves only
-              <code>SessionStopReq</code>; the drivers enter that state on their own.</li>
+              <code>FAILED_*</code> response leaves -2 only
+              <code>SessionStopReq</code> and ends a -20 communication outright;
+              the drivers enforce both on their own.</li>
           <li><strong>And about stopping.</strong> Pause is not terminate, and
               renegotiating a schedule is neither.</li>
         </ul>
@@ -184,6 +185,8 @@
               <td>All 34 body messages, <code>ds:Signature</code> included</td></tr>
           <tr><td><strong>ISO 15118-20</strong> message sets</td>
               <td><code>CommonMessages</code>, AC, DC, WPT, ACDP, and Amd 1's <code>AC_DER_IEC</code> / <code>AC_DER_SAE</code>; MCS on the DC flow</td></tr>
+          <tr><td><strong>DIN SPEC 70121</strong> message set</td>
+              <td>All DC messages, behind the off-by-default <code>din</code> feature — unauthenticated, no TLS</td></tr>
           <tr><td><strong>Session layer</strong></td>
               <td>Clock, spec timers and configurable loop budgets, ordering graphs for both generations, the message-set rule, the ISO 15118-2 charging-profile rule</td></tr>
           <tr><td><strong>EVCC / SECC drivers</strong></td>
@@ -223,10 +226,10 @@
         </p>
       </article>
       <article class="card">
-        <h3>DIN/TS 70121</h3>
+        <h3>A DIN session engine</h3>
         <p>
-          Its <em>message set</em> is not included. The handshake declines DIN by
-          name, and the framing and timers carry a DIN codec of your own.
+          DIN SPEC 70121's messages decode and encode; no driver runs a DIN
+          session, because its ordering and timers are in the paid DIN text.
         </p>
       </article>
     </div>

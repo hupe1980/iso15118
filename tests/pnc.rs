@@ -233,6 +233,30 @@ fn a_signature_algorithm_outside_the_profile_is_refused() {
     ));
 }
 
+/// \[V2G2-006\]: -2 signs with ECDSA over secp256r1 and SHA-256 and nothing
+/// else. A signature naming one of -20's suites is refused, although both are
+/// ISO 15118 suites.
+#[test]
+fn iso2_signs_with_ecdsa_p256_and_accepts_no_other_suite() {
+    assert_eq!(pnc::iso2::SUITE, Suite::EcdsaSha256);
+    let signature = signed(&one());
+    assert_eq!(
+        signature.signed_info.signature_method.algorithm,
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+    );
+    for other in [Suite::EcdsaSha512, Suite::Ed448] {
+        let mut s = signature.clone();
+        s.signed_info.signature_method.algorithm = other.signature_algorithm().into();
+        assert!(
+            matches!(
+                pnc::iso2::verify(&s, &one(), &Sha, &Key),
+                Err(PncError::UnsupportedAlgorithm(_))
+            ),
+            "{other:?}"
+        );
+    }
+}
+
 /// `HMACOutputLength` is the field behind CVE-2009-0217: an `XMLDSig` verifier
 /// that honoured the truncation a signer asked for would accept a signature
 /// over one byte of MAC. ISO 15118 has no HMAC suite at all, so a signature
@@ -396,6 +420,67 @@ mod iso20 {
             matches!(err, PncError::UnsupportedAlgorithm(_)),
             "a peer must not choose the caller's security level"
         );
+    }
+
+    /// \[V2G20-2475\]: a secp521r1 signature digests with SHA-512 and names
+    /// it in `DigestMethod`; a reference naming SHA-256 under it is refused.
+    #[test]
+    fn a_secp521r1_signature_digests_with_sha512() {
+        let signature = pnc::iso20::sign(Suite::EcdsaSha512, &one(), &Sha, &Key).unwrap();
+        assert_eq!(
+            signature.signed_info.reference[0].digest_method.algorithm,
+            "http://www.w3.org/2001/04/xmlenc#sha512"
+        );
+        let mut weaker = signature.clone();
+        weaker.signed_info.reference[0].digest_method.algorithm =
+            Suite::EcdsaSha256.digest_algorithm().into();
+        assert!(matches!(
+            pnc::iso20::verify(&weaker, &one(), pnc::iso20::SUITES, &Sha, &Key),
+            Err(PncError::UnsupportedAlgorithm(_))
+        ));
+    }
+
+    /// \[V2G20-2321\], \[V2G20-2320\]: both -20 suites are on by default,
+    /// secp521r1 first — the preferred one — and turning Ed448 off leaves it.
+    #[test]
+    fn secp521r1_is_the_preferred_suite() {
+        use iso15118::pnc::Algorithms;
+        assert_eq!(pnc::iso20::SUITES, [Suite::EcdsaSha512, Suite::Ed448]);
+        let default = Algorithms::default();
+        assert!(default.allows(Suite::EcdsaSha512) && default.allows(Suite::Ed448));
+        let ed448_off = Algorithms { secp521r1: true, ed448: false };
+        assert!(ed448_off.allows(Suite::EcdsaSha512) && !ed448_off.allows(Suite::Ed448));
+    }
+
+    /// \[V2G20-771\]: the header signature does not use `SignedInfo/@Id`,
+    /// `HMACOutputLength`, `Reference/@Type` or `SignatureValue/@Id`. A
+    /// signature built here has none, and one that carries any is refused
+    /// before a digest is computed.
+    #[test]
+    fn the_fields_v2g20_771_excludes_are_refused() {
+        type Break = fn(&mut iso15118::iso20::common::Signature);
+        let signature = pnc::iso20::sign(Suite::EcdsaSha512, &one(), &Sha, &Key).unwrap();
+        assert!(signature.signed_info.id.is_none());
+        assert!(signature.signature_value.id.is_none());
+        assert!(signature.signed_info.signature_method.hmac_output_length.is_none());
+        assert!(signature.signed_info.reference.iter().all(|r| r.r#type.is_none()));
+
+        let cases: [(Break, Option<&str>); 4] = [
+            (|s| s.signed_info.id = Some("x".into()), Some("SignedInfo/@Id")),
+            (|s| s.signature_value.id = Some("x".into()), Some("SignatureValue/@Id")),
+            (|s| s.signed_info.reference[0].r#type = Some("x".into()), Some("Reference/@Type")),
+            (|s| s.signed_info.signature_method.hmac_output_length = Some(8), None),
+        ];
+        for (break_it, field) in cases {
+            let mut broken = signature.clone();
+            break_it(&mut broken);
+            let err =
+                pnc::iso20::verify(&broken, &one(), pnc::iso20::SUITES, &Sha, &Key).unwrap_err();
+            match field {
+                Some(field) => assert_eq!(err, PncError::ForbiddenField { field }),
+                None => assert!(matches!(err, PncError::UnsupportedAlgorithm(_))),
+            }
+        }
     }
 
     /// \[V2G20-2473\]–\[V2G20-2476\]: -20 signs with ECDSA-SHA512 or Ed448,

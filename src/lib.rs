@@ -218,6 +218,10 @@ pub use generated::iso2;
 #[cfg_attr(docsrs, doc(cfg(feature = "iso20-common")))]
 pub use generated::iso20;
 
+#[cfg(feature = "din")]
+#[cfg_attr(docsrs, doc(cfg(feature = "din")))]
+pub use generated::din;
+
 mod error;
 pub use error::{Error, Result};
 

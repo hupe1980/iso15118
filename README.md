@@ -22,17 +22,18 @@
 
 The protocol an electric vehicle and a charging station speak over the CCS
 cable, in one crate: a schema-informed EXI codec generated from the official
-schemas, the ISO 15118-2 and -20 message sets, HomePlug link setup (SLAC), SECC
-discovery, V2GTP framing, the ordering rules and timers of both generations,
-session engines for both roles, and the Plug & Charge signature profile and PKI.
+schemas, the ISO 15118-2 and -20 message sets (DIN SPEC 70121's opt-in),
+HomePlug link setup (SLAC), SECC discovery, V2GTP framing, the ordering rules
+and timers of both generations, session engines for both roles, and the Plug &
+Charge signature profile and PKI.
 
 No sockets, no clock, no async runtime, no cryptography in the core — those are
 the caller's.
 
-> 🚧 **Pre-1.0.** All 166 message types — both generations and ISO 15118-20
-> Amd 1's AC_DER sets — round-trip byte for byte against the EXI reference
-> implementation, as documents and as signature fragments, and
-> 3 760 messages from captured charging sessions do the same against real equipment.
+> 🚧 **Pre-1.0.** All 201 message types — both generations, ISO 15118-20
+> Amd 1's AC_DER sets and DIN SPEC 70121 — round-trip byte for byte against
+> the EXI reference implementation, as documents and as signature fragments,
+> and 3 958 messages from captured charging sessions do the same.
 
 ## 💡 Why
 
@@ -170,6 +171,7 @@ assert_eq!(SessionStopReq::from_bytes(&bytes)?, req);
 | **SLAC** (ISO 15118-3) | Frame codec with every layout pinned, timers, the matching state machine for both roles |
 | **ISO 15118-2** | All 34 body messages, `ds:Signature` included |
 | **ISO 15118-20** | `CommonMessages`, AC, DC, WPT, ACDP, and Amd 1's `AC_DER_IEC` / `AC_DER_SAE`; MCS runs the DC set. The handshake uses the per-set namespaces deployed peers use ([`Iso20Set`](https://docs.rs/iso15118/latest/iso15118/enum.Iso20Set.html)) |
+| **DIN SPEC 70121** | The message set behind the off-by-default `din` feature, as `Message::Din`. Unauthenticated: no TLS, and `EVCCID` is replayable |
 | **Sessions** | Ordering graphs and spec timers for both generations and both roles; a -20 session admits only the message set of the service it selected; Plug & Charge refused without TLS; loop budgets a deployment can set (`LoopBudgets`), the DC safety phases excepted |
 | **EVCC / SECC drivers** | Handshake, sequencing, session-id stamping and checking, half-duplex both ways, pause and resume |
 | **Refusals** | `Message::refusal()` builds the response that refuses a request, and it always encodes. All 51 requests across the eight schema sets are covered |
@@ -180,36 +182,55 @@ assert_eq!(SessionStopReq::from_bytes(&bytes)?, req);
 | **Contract key delivery** | `pnc::envelope` — -2's AES-128-CBC envelope, -20's AES-GCM-256 envelopes (secp521r1, X448) with the check that the key belongs to its certificate, and -20's TPM 2.0 duplication blob for a vehicle with TPM |
 
 **Not included:** sending the OCSP request (it is built; the response you hand in is verified),
-transport and TLS, and the DIN/TS 70121 message set —
-`session::Connection` carries a caller's own DIN codec over the same framing.
+transport and TLS, and a DIN session engine — `session::Connection` frames and
+decodes a DIN session, and your code sequences it.
+
+## 📍 Status
+
+| Proven | How |
+|---|---|
+| Every message of both generations, Amd 1's AC_DER sets and DIN encodes as deployed peers read it | Byte-identical against the EXI reference implementation, as documents and as fragments, and against every captured message |
+| Every requirement cited where the code implements it is asserted by a test | Every -2 and -20 citation checked against the standard's text; `cargo test` fails on an untested one |
+| Sessions complete against stacks nobody here wrote | Josev 8 of 8 rows (both roles), EVerest 4 of 4 (Plug & Charge included) |
+| No input panics; lengths are bounded before allocation | Twelve fuzz targets; Kani proofs of V2GTP framing and the EXI bit reader |
+
+| Not proven | Why |
+|---|---|
+| Conformance to ISO 15118-4/-5/-21 test plans | The -20 test plan is not published; nothing here is conformance-tested |
+| -20 over TLS 1.3, -20 Plug & Charge and AC_DER against EVerest | everest-demo has no 2026.10 image yet; AC_DER is checked against the reference alone |
+| A DIN session engine | Its ordering graph and timers are in the paid DIN text, not read here |
+| Amd 1's cross-certificate path length and MCS rules | Amd 1's full text is not public |
+| `Connection`'s two buffer ceilings | Tested and fuzzed, not proved: the model checker runs out of memory |
 
 ## 🔬 Verification
 
 ```text
-scripts/verify-grammars.sh   all 2 / 80 / 54 / 42 / 48 / 38 / 34 / 48 / 49 element
-                             grammars agree with the reference  (395 total)
-scripts/verify-messages.sh   all 166 documents round-trip against the reference
-                             all 166 fragments round-trip against the reference
-scripts/verify-captures.sh   3760 messages decoded, 3760 re-encoded byte-identical,
-                             198 DIN frames declined by name,
+scripts/verify-grammars.sh   all 2 / 80 / 54 / 42 / 48 / 38 / 34 / 48 / 49 / 81
+                             element grammars agree with the reference  (476 total)
+scripts/verify-messages.sh   all 201 documents round-trip against the reference
+                             all 201 fragments round-trip against the reference
+scripts/verify-captures.sh   3958 messages decoded, 3958 re-encoded byte-identical,
+                             198 of them DIN,
                              4/4 Plug & Charge authorizations verify
 ```
 
 - **Differential, against `exificient`** — every grammar and every message, as
   document and as fragment. Certificate chains and the contract-key envelope are
   checked against **OpenSSL**, and all ten OEM provisioning leaves of Hubject's
-  public test PKI validate to its real V2G Root (-2 rules). Path validation also runs
+  public test PKI verify to its real V2G Root (-2 rules; their missing
+  `keyAgreement` fails Table F.5's profile). Path validation also runs
   against x509-limbo, with every deliberate divergence listed by reason.
-- **Replayed against real hardware** — 3 760 messages from sixteen captured
-  charging sessions (dSPACE DS5366 against Josev and RiseV2G), ISO 15118-2 and
-  -20 over TLS 1.3 included, decode and re-encode byte for byte.
+- **Replayed against real hardware** — 3 958 messages from sixteen captured
+  charging sessions (dSPACE DS5366 against Josev and RiseV2G), ISO 15118-2,
+  -20 over TLS 1.3 and a DIN session included, decode and re-encode byte for byte.
 - **Live against other stacks** — whole sessions in containers: Josev in both
   roles (-2 and -20, AC and DC), and EVerest's station for our vehicle (-2 and
   -20 DC, TLS, Plug & Charge, where EVerest verifies our signature).
 - **Citations checked against the text** — `scripts/verify-citations.sh`
-  confirms that each of the 110 requirement numbers cited here exists among the
+  confirms that each of the 112 requirement numbers cited here exists among the
   852 ISO 15118-2:2014 defines, and each ISO 15118-20 one among the 2022 text and
-  its Amd 1.
+  its Amd 1. Every requirement cited where the code implements it is also named
+  by a test, and `cargo test` fails on one that is not.
 - **Fuzzed** — twelve targets, run in CI on every push.
 
 ```sh

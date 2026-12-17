@@ -373,6 +373,8 @@ fn the_vehicle_refuses_to_send_a_request_that_is_out_of_sequence() {
     assert!(link.evcc.transmit_is_empty(), "nothing must have reached the wire");
 }
 
+/// \[V2G2-443\]: the station stops waiting once `V2G_SECC_Sequence_Timer`
+/// reaches `V2G_SECC_Sequence_Timeout` with no request, and ends the session.
 #[test]
 fn a_silent_vehicle_expires_the_sequence_timer() {
     let mut link = negotiated();
@@ -415,6 +417,8 @@ fn a_silent_charger_expires_the_vehicles_message_timer() {
     assert_eq!(closed, Some(evcc::Close::Timeout(Timer::Message)));
 }
 
+/// \[V2G2-172\] has the station answer `Failed_NoNegotiation`, and
+/// \[V2G2-173\] has the vehicle open no communication session after it.
 #[test]
 fn a_charger_with_nothing_in_common_says_so_and_stops() {
     let mut evcc =
@@ -435,6 +439,11 @@ fn a_charger_with_nothing_in_common_says_so_and_stops() {
         _ => None,
     });
     assert_eq!(closed, Some(evcc::Close::NoCommonProtocol));
+
+    // No `SessionSetupReq` follows a failed negotiation.
+    let setup = wrap(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    assert!(evcc.request(now, setup).is_err());
+    assert!(evcc.transmit_is_empty(), "nothing reached the wire");
 }
 
 fn ev_status() -> iso2::DCEVStatus {
@@ -554,20 +563,115 @@ fn a_failure_response_leaves_only_session_stop() {
 }
 
 /// A paused session is finished but not terminated: both sides keep the id, so
-/// the next session under it is a resume rather than a new one.
+/// the next session under it is a resume rather than a new one. The two
+/// closes are distinct because the data link's fate differs: terminated
+/// \[V2G2-717\] after `Terminate`, paused \[V2G2-718\] after `Pause`.
 #[test]
 fn a_paused_session_is_reported_as_paused() {
     let mut link = negotiated();
     link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq {
         evcc_id: vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
     }));
-    link.exchange(BodyChoice::SessionStopReq(iso2::SessionStopReq {
-        charging_session: iso2::ChargingSession::Pause,
-    }));
-
+    assert_eq!(
+        stop(&mut link, iso2::ChargingSession::Pause),
+        Some(evcc::Close::Paused),
+        "pause the data link, not terminate it"
+    );
     assert_eq!(link.evcc.session_id(), SESSION_ID, "the id survives, to resume under");
     assert!(link.secc.is_closed());
     assert!(link.evcc.is_closed());
+
+    // ...and a `Terminate` is reported as the normal close that takes the
+    // data link down.
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    assert_eq!(stop(&mut link, iso2::ChargingSession::Terminate), Some(evcc::Close::Normal));
+}
+
+/// Sends `SessionStopReq`, has it answered, and returns how the vehicle closed.
+fn stop(link: &mut Link, charging_session: iso2::ChargingSession) -> Option<evcc::Close> {
+    link.evcc
+        .request(
+            link.now,
+            wrap(BodyChoice::SessionStopReq(iso2::SessionStopReq { charging_session })),
+        )
+        .unwrap();
+    link.pump();
+    link.serve(|req| wrap(reply_to(req)));
+    link.pump();
+    core::iter::from_fn(|| link.evcc.poll_event()).find_map(|e| match e {
+        evcc::Event::Closed(why) => Some(why),
+        _ => None,
+    })
+}
+
+/// \[V2G2-633\]: without TLS the vehicle takes external identification and
+/// nothing else, even from a station that offers a contract as well.
+#[test]
+fn an_unsecured_vehicle_selects_external_identification_only() {
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    link.evcc
+        .request(
+            link.now,
+            wrap(BodyChoice::ServiceDiscoveryReq(iso2::ServiceDiscoveryReq {
+                service_scope: None,
+                service_category: None,
+            })),
+        )
+        .unwrap();
+    link.pump();
+    link.serve(|req| {
+        let mut res = reply_to(req);
+        if let BodyChoice::ServiceDiscoveryRes(r) = &mut res {
+            r.payment_option_list.payment_option.push(PaymentOption::Contract);
+        }
+        wrap(res)
+    });
+    link.pump();
+    while link.evcc.poll_event().is_some() {}
+
+    let select = |option| {
+        wrap(BodyChoice::PaymentServiceSelectionReq(iso2::PaymentServiceSelectionReq {
+            selected_payment_option: option,
+            selected_service_list: iso2::SelectedServiceList {
+                selected_service: vec![iso2::SelectedService {
+                    service_id: 1,
+                    parameter_set_id: None,
+                }],
+            },
+        }))
+    };
+    let e = link.evcc.request(link.now, select(PaymentOption::Contract)).unwrap_err();
+    assert!(matches!(e, evcc::EvccError::Flow(_)), "{e}");
+    assert!(link.evcc.transmit_is_empty(), "nothing reached the wire");
+    link.evcc.request(link.now, select(PaymentOption::ExternalPayment)).unwrap();
+}
+
+/// \[V2G2-436\]: each request arms `V2G_EVCC_Msg_Timeout` afresh, at the
+/// Table 109 value for its own message type.
+#[test]
+fn every_request_restarts_the_message_timer_at_its_own_timeout() {
+    let mut link = charging();
+    for (request, timeout) in [
+        (BodyChoice::CurrentDemandReq(current_demand()), Millis::from_millis(250)),
+        (BodyChoice::CurrentDemandReq(current_demand()), Millis::from_millis(250)),
+        (BodyChoice::PowerDeliveryReq(power_delivery(ChargeProgress::Stop)), Millis::from_secs(5)),
+        (
+            BodyChoice::WeldingDetectionReq(iso2::WeldingDetectionReq {
+                dc_ev_status: ev_status(),
+            }),
+            Millis::from_secs(2),
+        ),
+    ] {
+        link.advance(Millis::from_millis(100));
+        link.evcc.request(link.now, wrap(request)).unwrap();
+        assert_eq!(link.evcc.poll_timeout(), Some(link.now + timeout));
+        link.pump();
+        link.serve(|req| wrap(reply_to(req)));
+        link.pump();
+        while link.evcc.poll_event().is_some() {}
+    }
 }
 
 /// The other half of a pause: the vehicle comes back with the id it was given,
@@ -770,7 +874,9 @@ fn the_vehicle_will_not_ask_a_second_question_before_the_first_is_answered() {
 }
 
 /// The session id is the station's to assign and neither side's to choose per
-/// message, so the drivers stamp it rather than trusting the application to.
+/// message, so the drivers stamp it rather than trusting the application to:
+/// every request the vehicle sends carries the id `SessionSetupRes` returned
+/// \[V2G2-747\].
 #[test]
 fn the_session_id_is_stamped_in_rather_than_taken_from_the_message() {
     let mut link = negotiated();
@@ -800,6 +906,113 @@ fn the_session_id_is_stamped_in_rather_than_taken_from_the_message() {
         })
         .expect("the station accepted it");
     assert_eq!(request.session_id(), Some(SESSION_ID), "the wrong id never reached the wire");
+}
+
+/// \[V2G2-752\]: every response the station sends carries the id its
+/// `SessionSetupRes` returned, whatever the application put in the header.
+#[test]
+fn the_station_stamps_its_own_session_id_on_every_response() {
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    link.evcc
+        .request(
+            link.now,
+            wrap(BodyChoice::ServiceDiscoveryReq(iso2::ServiceDiscoveryReq {
+                service_scope: None,
+                service_category: None,
+            })),
+        )
+        .unwrap();
+    link.pump();
+    // The application answers under an id the station never assigned.
+    link.serve(|req| {
+        wrap_with(SessionId::new([0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]), reply_to(req))
+    });
+    link.pump();
+
+    let response = core::iter::from_fn(|| link.evcc.poll_event())
+        .find_map(|e| match e {
+            evcc::Event::Response(m) => Some(m),
+            _ => None,
+        })
+        .expect("the vehicle accepted the answer");
+    assert_eq!(response.session_id(), Some(SESSION_ID));
+    assert!(!link.evcc.is_closed());
+}
+
+/// \[V2G2-460\]: a request whose session id is not the one the station
+/// assigned is answered `FAILED_UnknownSession`, and the session ends. The
+/// `SessionSetupReq` that opens a session is the exception: it carries no
+/// assigned id yet.
+#[test]
+fn a_request_under_another_session_id_is_an_unknown_session() {
+    let mut link = negotiated();
+    // The opening request carries the zero id and is accepted.
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    while link.secc.poll_event().is_some() {}
+
+    // Bypass the EVCC, which would stamp the right id.
+    let mut raw = iso15118::session::Connection::new();
+    raw.set_protocol(Protocol::Iso2);
+    raw.send(&wrap_with(
+        SessionId::new([0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]),
+        BodyChoice::ServiceDiscoveryReq(iso2::ServiceDiscoveryReq {
+            service_scope: None,
+            service_category: None,
+        }),
+    ))
+    .unwrap();
+    link.secc.handle_input(link.now, &raw.take_transmit()).unwrap();
+
+    let mut refused = None;
+    let mut closed = None;
+    while let Some(event) = link.secc.poll_event() {
+        match event {
+            secc::Event::Refused { response_code, reason, .. } => {
+                refused = Some((response_code, reason));
+            }
+            secc::Event::Request(m) => panic!("{} was admitted", m.name()),
+            secc::Event::Closed(why) => closed = Some(why),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        refused,
+        Some((ResponseCode::FAILEDUnknownSession as u8, secc::Refusal::UnknownSession))
+    );
+    assert_eq!(closed, Some(secc::Close::Refused));
+}
+
+/// \[V2G2-751\]: the id `SessionSetupRes` returned does not change while the
+/// session lasts, so a station that answers under another one is not the
+/// session's station, and the vehicle ends it.
+#[test]
+fn a_station_that_changes_the_session_id_ends_the_session() {
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    let request = wrap(BodyChoice::ServiceDiscoveryReq(iso2::ServiceDiscoveryReq {
+        service_scope: None,
+        service_category: None,
+    }));
+    link.evcc.request(link.now, request.clone()).unwrap();
+    let _ = link.evcc.take_transmit();
+    while link.evcc.poll_event().is_some() {}
+
+    // The answer, framed outside the station so the id is not stamped.
+    let other = SessionId::new([0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0]);
+    let mut raw = iso15118::session::Connection::new();
+    raw.set_protocol(Protocol::Iso2);
+    raw.send(&wrap_with(other, reply_to(&request))).unwrap();
+
+    let e = link.evcc.handle_input(link.now, &raw.take_transmit()).unwrap_err();
+    assert!(
+        matches!(e, evcc::EvccError::WrongSession { expected, got } if expected == SESSION_ID && got == other)
+    );
+    let closed = core::iter::from_fn(|| link.evcc.poll_event()).find_map(|e| match e {
+        evcc::Event::Closed(why) => Some(why),
+        _ => None,
+    });
+    assert_eq!(closed, Some(evcc::Close::Fatal));
 }
 
 /// A station that answers the wrong question has a bug the vehicle would find;
@@ -1104,7 +1317,7 @@ fn the_vehicle_refuses_an_answer_to_a_question_it_did_not_ask() {
 /// A cable check is a *loop*: the station answers `Ongoing` and the vehicle
 /// asks again. The per-message timeout says nothing about how long that may go
 /// on, so without a budget of its own a vehicle waits forever for an isolation
-/// test that will never finish \[V2G2-717\].
+/// test that will never finish \[V2G2-700\]..\[V2G2-703\].
 #[test]
 fn the_cable_check_loop_has_a_budget_the_repeats_do_not_extend() {
     let mut link = negotiated();
@@ -1124,7 +1337,7 @@ fn the_cable_check_loop_has_a_budget_the_repeats_do_not_extend() {
     // The station keeps answering `Ongoing`, so the vehicle keeps asking.
     for _ in 0..8 {
         link.pump();
-        link.serve(|req| wrap(reply_to(req)));
+        link.serve(|req| wrap(ongoing(req)));
         link.pump();
         while link.evcc.poll_event().is_some() {}
         link.advance(Millis::from_secs(5));
@@ -1287,7 +1500,7 @@ fn a_station_out_of_time_says_so_instead_of_going_quiet() {
         while let Some(event) = link.secc.poll_event() {
             match event {
                 secc::Event::Request(req) => {
-                    link.secc.respond(link.now, wrap(reply_to(&req))).expect("respond");
+                    link.secc.respond(link.now, wrap(ongoing(&req))).expect("respond");
                 }
                 secc::Event::Overdue { message, response_code, phase } => {
                     overdue = Some((link.now - started, message, response_code, phase));
@@ -1335,4 +1548,258 @@ fn a_station_out_of_time_says_so_instead_of_going_quiet() {
         link.evcc.request(link.now, wrap(BodyChoice::CableCheckReq(cable_check()))).is_err(),
         "after a failure only SessionStopReq is left"
     );
+}
+
+// --- the V2G timers: when each starts, what stops it, what its expiry ends ---
+
+/// `reply_to`, from a station still deciding: the loop responses say
+/// `EVSEProcessing = Ongoing`.
+fn ongoing(request: &Message) -> BodyChoice {
+    let mut choice = reply_to(request);
+    match &mut choice {
+        BodyChoice::AuthorizationRes(r) => r.evse_processing = iso2::EVSEProcessing::Ongoing,
+        BodyChoice::ChargeParameterDiscoveryRes(r) => {
+            r.evse_processing = iso2::EVSEProcessing::Ongoing;
+        }
+        BodyChoice::CableCheckRes(r) => r.evse_processing = iso2::EVSEProcessing::Ongoing,
+        _ => {}
+    }
+    choice
+}
+
+/// One request, answered by `answer`, with the vehicle's events drained.
+fn turn(link: &mut Link, request: BodyChoice, answer: fn(&Message) -> BodyChoice) {
+    link.evcc.request(link.now, wrap(request)).expect("request");
+    link.pump();
+    link.serve(|req| wrap(answer(req)));
+    link.pump();
+    while link.evcc.poll_event().is_some() {}
+}
+
+fn evcc_closed(link: &mut Link) -> Option<evcc::Close> {
+    core::iter::from_fn(|| link.evcc.poll_event()).find_map(|e| match e {
+        evcc::Event::Closed(why) => Some(why),
+        _ => None,
+    })
+}
+
+fn secc_closed(link: &mut Link) -> Option<secc::Close> {
+    core::iter::from_fn(|| link.secc.poll_event()).find_map(|e| match e {
+        secc::Event::Closed(why) => Some(why),
+        _ => None,
+    })
+}
+
+/// A millisecond short of `budget`: the last instant a timer must not fire.
+fn just_short_of(budget: Millis) -> Millis {
+    Millis::from_millis(budget.as_millis() - 1)
+}
+
+/// \[V2G2-446\], \[V2G2-448\]: `V2G_EVCC_CommunicationSetup_Timer` starts with
+/// the session and ends it at 20 s if no `SessionSetupRes` has arrived; one
+/// that arrives in time stops it.
+#[test]
+fn the_vehicle_gives_up_on_a_session_setup_that_never_completes() {
+    use iso15118::session::timers::iso2 as t;
+    assert_eq!(EvccConfig::default().setup_timeout, t::EVCC_COMMUNICATION_SETUP_TIMEOUT);
+
+    // The handshake is answered at once; no `SessionSetupReq` follows it.
+    let mut link = negotiated();
+    assert_eq!(link.evcc.poll_timeout(), Some(Instant::ZERO + t::EVCC_COMMUNICATION_SETUP_TIMEOUT));
+    link.advance(just_short_of(t::EVCC_COMMUNICATION_SETUP_TIMEOUT));
+    assert!(!link.evcc.is_closed());
+    link.advance(Millis::from_millis(1));
+    assert_eq!(evcc_closed(&mut link), Some(evcc::Close::Timeout(Timer::CommunicationSetup)));
+
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    assert_eq!(link.evcc.poll_timeout(), None, "SessionSetupRes stopped the setup timer");
+}
+
+/// \[V2G2-716\]: the station stops waiting for `SessionSetupReq` once
+/// `V2G_SECC_CommunicationSetup_Performance_Time` (18 s) has passed without a
+/// `SessionSetupRes` sent — a vehicle that completes the handshake and then
+/// says nothing included — and the timer runs until that response, not until
+/// the handshake.
+///
+/// \[V2G2-714\]: the 18 s count from the instant handed to `Secc::opened`,
+/// which the caller sets to the data link coming up.
+#[test]
+fn the_station_gives_up_on_a_vehicle_that_never_sets_up_a_session() {
+    use iso15118::session::timers::iso2 as t;
+
+    let mut link = negotiated();
+    assert_eq!(
+        link.secc.poll_timeout(),
+        Some(Instant::ZERO + t::SECC_COMMUNICATION_SETUP_PERFORMANCE_TIME)
+    );
+    link.advance(just_short_of(t::SECC_COMMUNICATION_SETUP_PERFORMANCE_TIME));
+    assert!(!link.secc.is_closed());
+    link.advance(Millis::from_millis(1));
+    assert_eq!(secc_closed(&mut link), Some(secc::Close::Timeout(Timer::CommunicationSetup)));
+    assert!(!link.evcc.is_closed(), "the station gives up while the vehicle still listens");
+
+    let mut link = negotiated();
+    link.exchange(BodyChoice::SessionSetupReq(iso2::SessionSetupReq { evcc_id: vec![0; 6] }));
+    assert_eq!(
+        link.secc.poll_timeout(),
+        Some(link.now + t::SECC_SEQUENCE_TIMEOUT),
+        "SessionSetupRes stopped the setup timer; the sequence timer is what is left"
+    );
+}
+
+/// \[V2G2-703\]: a `CableCheckRes` with `EVSEProcessing = Finished` stops
+/// `V2G_EVCC_CableCheck_Timer`, so the time the vehicle then takes to move on
+/// is not counted against the isolation test — and the station's own budget
+/// stops with the answer it sent \[V2G2-713\].
+#[test]
+fn a_finished_cable_check_stops_the_cable_check_budget() {
+    let mut link = negotiated();
+    for req in setup_through_authorization() {
+        link.exchange(req);
+    }
+    link.exchange(BodyChoice::ChargeParameterDiscoveryReq(charge_parameter_discovery()));
+
+    turn(&mut link, BodyChoice::CableCheckReq(cable_check()), ongoing);
+    link.advance(Millis::from_secs(30));
+    turn(&mut link, BodyChoice::CableCheckReq(cable_check()), reply_to);
+    assert_eq!(link.evcc.poll_timeout(), None, "Finished stopped the vehicle's budget");
+
+    // Past both sides' 40 s / 38 s from the first `CableCheckReq`.
+    link.advance(Millis::from_secs(15));
+    assert!(!link.evcc.is_closed());
+    let res = link.exchange(BodyChoice::PreChargeReq(iso2::PreChargeReq {
+        dc_ev_status: ev_status(),
+        ev_target_voltage: physical(400),
+        ev_target_current: physical(2),
+    }));
+    assert!(matches!(res, BodyChoice::PreChargeRes(r) if r.response_code == ResponseCode::OK));
+}
+
+/// \[V2G2-704\], \[V2G2-707\]: `V2G_EVCC_PreCharge_Timer` starts at the first
+/// `PreChargeReq`, is not restarted by the repeats, ends the session at 7 s,
+/// and stops when the vehicle decides pre-charge is done and moves on.
+#[test]
+fn the_pre_charge_budget_runs_from_the_first_request_until_the_vehicle_moves_on() {
+    use iso15118::session::timers::iso2 as t;
+    fn at_pre_charge() -> Link {
+        let mut link = negotiated();
+        for req in setup_through_authorization() {
+            link.exchange(req);
+        }
+        link.exchange(BodyChoice::ChargeParameterDiscoveryReq(charge_parameter_discovery()));
+        link.exchange(BodyChoice::CableCheckReq(cable_check()));
+        link
+    }
+    let pre_charge = || {
+        BodyChoice::PreChargeReq(iso2::PreChargeReq {
+            dc_ev_status: ev_status(),
+            ev_target_voltage: physical(400),
+            ev_target_current: physical(2),
+        })
+    };
+
+    let mut link = at_pre_charge();
+    let started = link.now;
+    for _ in 0..4 {
+        turn(&mut link, pre_charge(), reply_to);
+        link.advance(Millis::from_secs(1));
+    }
+    assert_eq!(link.evcc.poll_timeout(), Some(started + t::EVCC_PRE_CHARGE_TIMEOUT));
+    link.advance(just_short_of(Millis::from_secs(3)));
+    assert!(!link.evcc.is_closed());
+    link.advance(Millis::from_millis(1));
+    assert_eq!(evcc_closed(&mut link), Some(evcc::Close::Timeout(Timer::Ongoing)));
+
+    let mut link = at_pre_charge();
+    turn(&mut link, pre_charge(), reply_to);
+    link.advance(Millis::from_secs(4));
+    link.exchange(BodyChoice::PowerDeliveryReq(power_delivery(ChargeProgress::Start)));
+    link.advance(Millis::from_secs(4));
+    assert!(!link.evcc.is_closed(), "pre-charge ended when the vehicle moved on");
+}
+
+/// `AuthorizationReq` with the steps before it, separately.
+fn up_to_authorization() -> (Link, BodyChoice) {
+    let mut link = negotiated();
+    let mut steps = setup_through_authorization();
+    let authorization = steps.pop().expect("AuthorizationReq");
+    for req in steps {
+        link.exchange(req);
+    }
+    (link, authorization)
+}
+
+/// \[V2G2-710\], \[V2G2-711\]: once the station answers `Ongoing`,
+/// `V2G_EVCC_Ongoing_Timer` runs, the repeats do not restart it, and at 60 s
+/// without `Finished` the vehicle stops the session.
+#[test]
+fn the_vehicle_gives_up_on_a_station_that_stays_ongoing() {
+    use iso15118::session::timers::iso2 as t;
+
+    let (mut link, authorization) = up_to_authorization();
+    let started = link.now;
+    turn(&mut link, authorization.clone(), ongoing);
+    assert_eq!(link.evcc.poll_timeout(), Some(started + t::EVCC_ONGOING_TIMEOUT));
+    for _ in 0..5 {
+        link.advance(Millis::from_secs(10));
+        turn(&mut link, authorization.clone(), ongoing);
+    }
+    assert_eq!(link.evcc.poll_timeout(), Some(started + t::EVCC_ONGOING_TIMEOUT));
+    link.advance(just_short_of(Millis::from_secs(10)));
+    assert!(!link.evcc.is_closed());
+    link.advance(Millis::from_millis(1));
+    assert_eq!(evcc_closed(&mut link), Some(evcc::Close::Timeout(Timer::Ongoing)));
+}
+
+/// \[V2G2-712\], \[V2G2-713\]: the station's `V2G_SECC_Ongoing_Timer` runs
+/// from its first `Ongoing`, and at 55 s — inside the vehicle's 60 — the next
+/// request is the one it answers `FAILED`.
+#[test]
+fn a_station_still_deciding_at_its_ongoing_budget_answers_failed() {
+    use iso15118::session::timers::iso2 as t;
+
+    let (mut link, authorization) = up_to_authorization();
+    let started = link.now;
+    for _ in 0..5 {
+        turn(&mut link, authorization.clone(), ongoing);
+        link.advance(Millis::from_secs(10));
+    }
+    turn(&mut link, authorization.clone(), ongoing);
+    assert_eq!(link.secc.poll_timeout(), Some(started + t::SECC_ONGOING_PERFORMANCE_TIME));
+
+    link.advance(Millis::from_secs(5));
+    link.evcc.request(link.now, wrap(authorization)).expect("the vehicle is still asking");
+    link.pump();
+    let overdue = core::iter::from_fn(|| link.secc.poll_event()).find_map(|e| match e {
+        secc::Event::Overdue { response_code, phase, .. } => Some((response_code, phase)),
+        _ => None,
+    });
+    assert_eq!(overdue, Some((ResponseCode::FAILED as u8, "Authorized")));
+    assert!(!link.evcc.is_closed(), "the vehicle's 60 s have not run out");
+}
+
+/// \[V2G2-711\], \[V2G2-713\]: `EVSEProcessing = Finished` stops both sides'
+/// `Ongoing` timers. A vehicle that then takes its time over the next request
+/// is neither timed out by its own budget nor refused by the station's.
+#[test]
+fn a_finished_answer_stops_both_ongoing_budgets() {
+    use iso15118::session::timers::iso2 as t;
+
+    let (mut link, authorization) = up_to_authorization();
+    turn(&mut link, authorization.clone(), ongoing);
+    link.advance(Millis::from_secs(50));
+    turn(&mut link, authorization, reply_to);
+    assert_eq!(link.evcc.poll_timeout(), None);
+    assert_eq!(link.secc.poll_timeout(), Some(link.now + t::SECC_SEQUENCE_TIMEOUT));
+
+    // 58 s after the first `Ongoing`: past the station's 55, short of 60.
+    link.advance(Millis::from_secs(8));
+    let res = link.exchange(BodyChoice::ChargeParameterDiscoveryReq(charge_parameter_discovery()));
+    assert!(
+        matches!(res, BodyChoice::ChargeParameterDiscoveryRes(r) if r.response_code == ResponseCode::OK)
+    );
+    // ...and past 60 as well.
+    link.advance(Millis::from_secs(5));
+    assert!(!link.evcc.is_closed() && !link.secc.is_closed());
 }

@@ -38,6 +38,9 @@ mkdir -p "$OUT/iso20"
 echo "ISO 15118-2"
 run "$SCHEMAS/iso15118-2/V2G_CI_MsgDef.xsd" --emit -o "$OUT/iso2.rs"
 
+echo "DIN SPEC 70121"
+run "$SCHEMAS/din70121/V2G_CI_MsgDef.xsd" --emit -o "$OUT/din.rs"
+
 echo "ISO 15118-20"
 # CommonTypes is shared by every -20 schema, so it is generated once and the
 # others refer to it rather than duplicating a hundred types five times.
@@ -95,6 +98,12 @@ pub mod iso2;
 #[cfg_attr(docsrs, doc(cfg(feature = "iso20-common")))]
 /// ISO 15118-20 message sets, one module per schema set.
 pub mod iso20;
+
+#[cfg(feature = "din")]
+#[cfg_attr(docsrs, doc(cfg(feature = "din")))]
+/// DIN SPEC 70121 message set: the `urn:din:70121:2012` schemas, one
+/// `V2G_Message` root over a body choice, as -2's.
+pub mod din;
 RUST
 
 cat > "$OUT/iso20/mod.rs" <<'RUST'

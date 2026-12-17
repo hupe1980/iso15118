@@ -28,10 +28,10 @@ use super::{
     check_suite, check_transforms, pair,
 };
 
-/// The suites ISO 15118-20 defines: ECDSA over secp521r1 with SHA-512
-/// \[V2G20-2473\] \[V2G20-2475\], and Ed448 with SHAKE256 \[V2G20-2474\]
-/// \[V2G20-2476\]. secp521r1 is preferred \[V2G20-2321\]; a deployment
-/// disables one by leaving it out of `accepted` \[V2G20-2320\].
+/// The suites ISO 15118-20 defines, in order of preference: ECDSA over
+/// secp521r1 with SHA-512 \[V2G20-2473\] \[V2G20-2475\], the preferred one
+/// \[V2G20-2321\], and Ed448 with SHAKE256 \[V2G20-2474\] \[V2G20-2476\]. A
+/// deployment disables one by leaving it out of `accepted` \[V2G20-2320\].
 pub const SUITES: &[Suite] = &[Suite::EcdsaSha512, Suite::Ed448];
 
 /// Builds the `ds:Signature` that covers `elements`, using `suite`.
@@ -122,7 +122,7 @@ pub fn verify_with(
     coding: ValueCoding,
 ) -> Result<(), PncError> {
     let info = &signature.signed_info;
-    // \[V2G2-771\]: three attributes the schema carries and the profile
+    // \[V2G20-771\]: three attributes the schema carries and the profile
     // forbids. Checked first, because a signature that uses one is not a
     // signature to spend a hash on.
     check_forbidden(
