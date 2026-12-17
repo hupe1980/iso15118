@@ -28,6 +28,12 @@ pub mod iso20;
 
 #[cfg(feature = "din")]
 #[cfg_attr(docsrs, doc(cfg(feature = "din")))]
-/// DIN SPEC 70121 message set: the `urn:din:70121:2012` schemas, one
-/// `V2G_Message` root over a body choice, as -2's.
+/// **Unauthenticated.** DIN SPEC 70121 runs without TLS, and its only
+/// identity, `EVCCID`, is replayable: enable it to read or answer a DIN peer,
+/// never as the generation you prefer.
+///
+/// The message set: the `urn:din:70121:2012` schemas, one `V2G_Message` root
+/// over a body choice, as -2's. [`Message::Din`](crate::message::Message::Din)
+/// under [`Protocol::Din70121`](crate::Protocol::Din70121); no driver runs a
+/// DIN session.
 pub mod din;

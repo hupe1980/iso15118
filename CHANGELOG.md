@@ -6,6 +6,13 @@ breaking one, and it is bumped whenever the public API changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 versioning follows [Cargo's pre-1.0 semver](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## [0.11.1] — 2026-12-17
+
+### Fixed
+
+- The `din` module's documentation opens with what the feature does not do:
+  DIN SPEC 70121 runs without TLS and its `EVCCID` is replayable.
+
 ## [0.11.0] — 2026-12-17
 
 **DIN SPEC 70121's message set, every cited requirement asserted by a test, and
@@ -834,6 +841,7 @@ charging-profile rule is implemented.
 
 Earlier releases predate this file.
 
+[0.11.1]: https://github.com/hupe1980/iso15118/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/hupe1980/iso15118/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/iso15118/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/iso15118/compare/v0.8.0...v0.9.0
