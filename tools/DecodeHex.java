@@ -16,9 +16,18 @@ import java.io.*;
  * usage: DecodeHex <schema.xsd> <hex>
  */
 public class DecodeHex {
+    // -20's xmldsig schema names http://www.w3.org/2001/XMLSchema.dtd, which
+    // Xerces would fetch on every run; W3C throttles that, so runs failed at
+    // random. Its internal subset declares all the schema uses.
+    static final org.apache.xerces.xni.parser.XMLEntityResolver NO_DTD = id ->
+        id.getLiteralSystemId() != null && id.getLiteralSystemId().endsWith(".dtd")
+            ? new org.apache.xerces.xni.parser.XMLInputSource(id.getPublicId(),
+                id.getLiteralSystemId(), id.getBaseSystemId(), new java.io.StringReader(""), null)
+            : null;
+
     public static void main(String[] args) throws Exception {
         EXIFactory ef = DefaultEXIFactory.newInstance();
-        ef.setGrammars(GrammarFactory.newInstance().createGrammars(args[0]));
+        ef.setGrammars(GrammarFactory.newInstance().createGrammars(args[0], NO_DTD));
         ef.setCodingMode(CodingMode.BIT_PACKED);
         ef.setFidelityOptions(FidelityOptions.createDefault());
 

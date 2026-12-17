@@ -14,6 +14,15 @@ import java.util.*;
  * usage: GrammarDump <schema.xsd>
  */
 public class GrammarDump {
+    // -20's xmldsig schema names http://www.w3.org/2001/XMLSchema.dtd, which
+    // Xerces would fetch on every run; W3C throttles that, so runs failed at
+    // random. Its internal subset declares all the schema uses.
+    static final org.apache.xerces.xni.parser.XMLEntityResolver NO_DTD = id ->
+        id.getLiteralSystemId() != null && id.getLiteralSystemId().endsWith(".dtd")
+            ? new org.apache.xerces.xni.parser.XMLInputSource(id.getPublicId(),
+                id.getLiteralSystemId(), id.getBaseSystemId(), new java.io.StringReader(""), null)
+            : null;
+
     static Map<Grammar, Integer> ids = new IdentityHashMap<>();
     static List<Grammar> order = new ArrayList<>();
 
@@ -31,7 +40,7 @@ public class GrammarDump {
     }
 
     public static void main(String[] args) throws Exception {
-        Grammars g = GrammarFactory.newInstance().createGrammars(args[0]);
+        Grammars g = GrammarFactory.newInstance().createGrammars(args[0], NO_DTD);
 
         // The document grammar's content state lists every global element; its
         // production bodies are the element grammars we want to compare.
