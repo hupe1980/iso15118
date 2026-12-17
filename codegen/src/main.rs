@@ -54,6 +54,7 @@ mod emit;
 mod grammar;
 mod layout;
 mod sample;
+mod size;
 mod xsd;
 
 use std::fmt::Write as _;
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
     let mut dump = false;
     let mut emit = false;
     let mut samples = false;
+    let mut sizes = false;
     let mut why = false;
     let mut emit_namespaces: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut extern_modules: std::collections::BTreeMap<String, String> =
@@ -91,6 +93,7 @@ fn main() -> ExitCode {
             "--dump" => dump = true,
             "--emit" => emit = true,
             "--samples" => samples = true,
+            "--sizes" => sizes = true,
             "--why" => why = true,
             "--emit-ns" => match args.next() {
                 Some(ns) => {
@@ -152,6 +155,29 @@ fn main() -> ExitCode {
         }
         if !any {
             println!("every complex type in this schema set is generated");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if sizes {
+        // Largest first, unbounded last with the field that has no bound.
+        let mut rows: Vec<_> =
+            size::Sizer::new(&schema, emit_namespaces).all().into_iter().collect();
+        rows.sort_by(|a, b| {
+            let key = |m: &size::Measure| m.size.bytes().map_or(0, |n| n + 1);
+            key(&b.1).cmp(&key(&a.1)).then_with(|| a.0.cmp(&b.0))
+        });
+        for (name, m) in rows {
+            let signed = match (m.signed, m.ids) {
+                (true, true) => "\t+ds:Signature +Id",
+                (true, false) => "\t+ds:Signature",
+                (false, true) => "\t+Id",
+                (false, false) => "",
+            };
+            match m.size {
+                size::Size::Bytes(n) => println!("{n}\t{name}{signed}"),
+                size::Size::Unbounded(why) => println!("unbounded\t{name}\t{why}{signed}"),
+            }
         }
         return ExitCode::SUCCESS;
     }
@@ -488,6 +514,7 @@ fn print_usage() {
     eprintln!("  --emit       emit Rust message types and codecs");
     eprintln!("  --emit-ns    restrict --emit to one namespace (repeatable)");
     eprintln!("  --samples    write one XML instance per global element into --out <dir>");
+    eprintln!("  --sizes      print each global element's flat storage at its schema maxima");
     eprintln!("  --why        list every complex type that is not generated, and why");
     eprintln!("  --extern     <namespace>=<rust::path> for types another module owns");
     eprintln!("  --type, -t   report only the named complex type");
@@ -516,6 +543,23 @@ mod tests {
             return None;
         }
         Some(Schema::load(&path).expect("the schema set should load"))
+    }
+
+    /// `--sizes` on the one schema small enough to work out by hand: twenty
+    /// `AppProtocol` entries of a 100-character URI (400 bytes at UTF-8's
+    /// worst) and four numbers (8 each), plus the repetition's tag; the answer
+    /// is an enumeration and an optional schema id.
+    #[test]
+    fn sizes_match_the_hand_count() {
+        let Some(schema) = load("concepts/reference/iso15118-2/V2G_CI_AppProtocol.xsd") else {
+            return;
+        };
+        let sizes = size::Sizer::new(&schema, std::collections::BTreeSet::new()).all();
+        assert_eq!(
+            sizes["supportedAppProtocolReq"].size,
+            size::Size::Bytes(20 * (400 + 4 * 8) + 1)
+        );
+        assert_eq!(sizes["supportedAppProtocolRes"].size, size::Size::Bytes(1 + 8 + 1));
     }
 
     #[test]

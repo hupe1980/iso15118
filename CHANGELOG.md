@@ -6,6 +6,36 @@ breaking one, and it is bumped whenever the public API changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 versioning follows [Cargo's pre-1.0 semver](https://doc.rust-lang.org/cargo/reference/semver.html).
 
+## [0.12.0] — 2026-12-17
+
+### Changed
+
+- `exi::BitWriter::write_bits` and `write_bytes` write nothing when the value
+  does not fit, and return `ExiError::OutputFull`; they used to fill the buffer
+  first. `encode_growing` retries either way.
+
+### Performance
+
+- The EXI bit reader and writer move up to a byte per step instead of a bit, and
+  aligned byte runs are copied whole: -20 messages encode up to 30 % faster.
+- `ExiDocument::to_vec` starts from 256 bytes instead of 4 KiB, so a queued
+  message holds what it needs rather than 4 KiB.
+
+### Added
+
+- Kani proofs that the bit writer's output reads back unchanged at any
+  alignment, and that `Connection`'s receive buffer never holds more than one
+  frame (`split_frame`'s incomplete case, every ceiling).
+- `tests/x509_limbo.rs` checks the tally the verification page states.
+- The embedded page states what fixed storage at schema maxima would cost
+  (0.3–0.9 KB for loop messages, 858 KB and 4.2 MB for -2's and -20's
+  schedules); the code generator prints it per message (`--sizes`).
+
+### Fixed
+
+- The verification page's x509-limbo tally: 8 815 agree and 947 are listed,
+  not 8 800 and 962 (a count from before revocation checking).
+
 ## [0.11.1] — 2026-12-17
 
 ### Fixed
@@ -841,6 +871,7 @@ charging-profile rule is implemented.
 
 Earlier releases predate this file.
 
+[0.12.0]: https://github.com/hupe1980/iso15118/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/hupe1980/iso15118/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/hupe1980/iso15118/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/iso15118/compare/v0.9.0...v0.10.0

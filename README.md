@@ -192,7 +192,7 @@ decodes a DIN session, and your code sequences it.
 | Every message of both generations, Amd 1's AC_DER sets and DIN encodes as deployed peers read it | Byte-identical against the EXI reference implementation, as documents and as fragments, and against every captured message |
 | Every requirement cited where the code implements it is asserted by a test | Every -2 and -20 citation checked against the standard's text; `cargo test` fails on an untested one |
 | Sessions complete against stacks nobody here wrote | Josev 8 of 8 rows (both roles), EVerest 4 of 4 (Plug & Charge included) |
-| No input panics; lengths are bounded before allocation | Twelve fuzz targets; Kani proofs of V2GTP framing and the EXI bit reader |
+| No input panics; lengths are bounded before allocation | Twelve fuzz targets; Kani proofs of V2GTP framing, `Connection`'s receive ceiling and the EXI bit reader and writer |
 
 | Not proven | Why |
 |---|---|
@@ -200,7 +200,6 @@ decodes a DIN session, and your code sequences it.
 | -20 over TLS 1.3, -20 Plug & Charge and AC_DER against EVerest | everest-demo has no 2026.10 image yet; AC_DER is checked against the reference alone |
 | A DIN session engine | Its ordering graph and timers are in the paid DIN text, not read here |
 | Amd 1's cross-certificate path length and MCS rules | Amd 1's full text is not public |
-| `Connection`'s two buffer ceilings | Tested and fuzzed, not proved: the model checker runs out of memory |
 
 ## 🔬 Verification
 

@@ -128,6 +128,35 @@ fn every_in_profile_case_reaches_limbo_verdict_or_is_listed() {
         diverged.values().sum::<usize>()
     );
 
+    // The verification page states this tally; it is measured here, where the
+    // suite is, like every other published number.
+    let page = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/site/content/docs/verification.md"
+    ))
+    .expect("read verification.md");
+    let stated = format!(
+        "of {} cases, {} reach limbo's verdict, {out_of_profile} use algorithms ISO 15118 lacks, \
+         and {} are listed",
+        grouped(total),
+        grouped(agree),
+        grouped(diverged.values().sum()),
+    );
+    assert!(page.contains(&stated), "verification.md should say \"{stated}\"");
+    for (class, words) in [
+        ("profile", "profile rules"),
+        ("caller", "the caller's checks"),
+        ("path-length", "chains over three certificates"),
+    ] {
+        let n = diverged.get(class).copied().unwrap_or(0);
+        let phrase = format!("({n})");
+        let at = page.find(words).unwrap_or_else(|| panic!("verification.md names no {words}"));
+        assert!(
+            page[at..].split_once(phrase.as_str()).is_some_and(|(gap, _)| gap.len() < 60),
+            "verification.md should give {words} as {phrase}"
+        );
+    }
+
     assert!(unknown.is_empty(), "divergences.tsv lists cases limbo does not have: {unknown:?}");
     assert!(
         stale.is_empty(),
@@ -343,4 +372,17 @@ fn the_base64_decoder_agrees_with_known_vectors() {
     assert_eq!(base64("TWFu"), b"Man");
     assert_eq!(base64("TWE="), b"Ma");
     assert_eq!(base64("TQ=="), b"M");
+}
+
+/// `9807` as the pages write it, `9 807`.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }

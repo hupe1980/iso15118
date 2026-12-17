@@ -569,9 +569,9 @@ pub trait ExiDocument: Sized {
 pub fn encode_growing(
     mut encode: impl FnMut(&mut [u8]) -> ExiResult<usize>,
 ) -> ExiResult<alloc::vec::Vec<u8>> {
-    // ISO 15118 caps a V2GTP payload at 4 GiB but real messages are far
-    // smaller; grow from a realistic size rather than guessing big.
-    let mut buf = alloc::vec![0u8; 4096];
+    // Most messages are tens of bytes and the result is what gets queued:
+    // start small and let the rare certificate message retry.
+    let mut buf = alloc::vec![0u8; 256];
     loop {
         match encode(&mut buf) {
             Ok(n) => {

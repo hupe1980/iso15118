@@ -406,6 +406,23 @@ mod verification {
         }
     }
 
+    /// For every input of up to 16 bytes and every ceiling, an incomplete frame
+    /// is shorter than one frame of the largest allowed payload — so the bytes
+    /// [`crate::session::Connection`] keeps between reads never exceed its
+    /// `max_payload_len + HEADER_LEN` ceiling, and its overflow check is a
+    /// guard that cannot fire.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn an_incomplete_frame_is_within_one_frame() {
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any_where(|&l: &usize| l <= bytes.len());
+        let max_payload_len: usize = kani::any();
+
+        if split_frame(&bytes[..len], max_payload_len) == Err(V2gtpError::Incomplete) {
+            assert!(len <= max_payload_len.saturating_add(HEADER_LEN));
+        }
+    }
+
     /// For every payload of up to 8 bytes and every output buffer of up to 20,
     /// `write_frame` never writes past `out`, reports exactly what it wrote,
     /// and what it wrote splits back to the same payload.

@@ -18,6 +18,15 @@ bytes, not contiguous in the input, so decoded values are owned. Every length is
 bounded by its schema facet and by the bytes remaining before anything is
 reserved. You need an allocator — `embedded-alloc` or a static arena works.
 
+Fixed storage instead of a heap would have to hold each message at its schema
+maxima. Charge-loop messages need 0.3–0.9 KB, but -2's
+`ChargeParameterDiscoveryRes` needs 858 KB and -20's `ScheduleExchangeRes`
+4.2 MB (schedules of 1 024 and 2 048 entries), and `xs:ID` attributes and XML
+signatures have no schema bound at all. Capping lower would refuse messages a
+conforming peer may send, so the crate allocates what a message actually holds
+and bounds it by `max_payload_len` below. The repository's code generator prints
+the figure for every message (`--sizes`).
+
 ## Bound the buffers
 
 The default maximum V2GTP payload is 1 MiB. Set it to what the target holds:

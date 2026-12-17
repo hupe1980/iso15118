@@ -64,11 +64,33 @@ impl<'a> BitWriter<'a> {
     /// Writes the low `n` bits of `value`, most-significant first.
     ///
     /// `n` must be in `0..=64`; the bits above `n` in `value` must be zero.
+    ///
+    /// A write that does not fit writes nothing and returns
+    /// [`ExiError::OutputFull`].
     pub fn write_bits(&mut self, value: u64, n: u32) -> ExiResult<()> {
         debug_assert!(n <= 64, "bit width {n} out of range");
         debug_assert!(n == 64 || value >> n == 0, "value {value} exceeds {n} bits");
-        for i in (0..n).rev() {
-            self.write_bit((value >> i) & 1 == 1)?;
+        let width = n as usize;
+        if width > self.buf.len() * 8 - self.pos {
+            return Err(ExiError::OutputFull);
+        }
+        // A byte's worth of bits per step: the free bits of the current byte,
+        // or all that remain.
+        let mut left = n;
+        while left > 0 {
+            #[allow(clippy::cast_possible_truncation, reason = "a bit offset, below 8")]
+            let off = (self.pos % 8) as u32;
+            let take = left.min(8 - off);
+            left -= take;
+            // At most 8 bits, so the cast keeps them all.
+            #[allow(clippy::cast_possible_truncation)]
+            let bits = ((value >> left) & ((1 << take) - 1)) as u8;
+            let slot = &mut self.buf[self.pos / 8];
+            if off == 0 {
+                *slot = 0;
+            }
+            *slot |= bits << (8 - off - take);
+            self.pos += take as usize;
         }
         Ok(())
     }
@@ -80,6 +102,15 @@ impl<'a> BitWriter<'a> {
 
     /// Writes a slice of bytes.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> ExiResult<()> {
+        if bytes.len() > (self.buf.len() * 8 - self.pos) / 8 {
+            return Err(ExiError::OutputFull);
+        }
+        if self.is_aligned() {
+            let at = self.pos / 8;
+            self.buf[at..at + bytes.len()].copy_from_slice(bytes);
+            self.pos += bytes.len() * 8;
+            return Ok(());
+        }
         for &b in bytes {
             self.write_byte(b)?;
         }
@@ -156,8 +187,15 @@ impl<'a> BitReader<'a> {
             return Err(ExiError::UnexpectedEnd);
         }
         let mut acc = 0u64;
-        for _ in 0..n {
-            acc = (acc << 1) | u64::from(self.read_bit()?);
+        let mut left = n;
+        while left > 0 {
+            #[allow(clippy::cast_possible_truncation, reason = "a bit offset, below 8")]
+            let off = (self.pos % 8) as u32;
+            let take = left.min(8 - off);
+            let byte = u64::from(self.buf[self.pos / 8]);
+            acc = (acc << take) | ((byte >> (8 - off - take)) & ((1 << take) - 1));
+            self.pos += take as usize;
+            left -= take;
         }
         Ok(acc)
     }
@@ -173,6 +211,12 @@ impl<'a> BitReader<'a> {
     pub fn read_bytes(&mut self, out: &mut [u8]) -> ExiResult<()> {
         if out.len().saturating_mul(8) > self.bits_remaining() {
             return Err(ExiError::UnexpectedEnd);
+        }
+        if self.is_aligned() {
+            let at = self.pos / 8;
+            out.copy_from_slice(&self.buf[at..at + out.len()]);
+            self.pos += out.len() * 8;
+            return Ok(());
         }
         for slot in out.iter_mut() {
             *slot = self.read_byte()?;
@@ -227,6 +271,37 @@ mod verification {
             }
         }
         assert!(reader.bit_pos() <= len * 8);
+    }
+
+    /// For every value of every width up to 64 bits, written after up to 16
+    /// bits at any alignment: the reader gets the same value back, and a write
+    /// that does not fit fails with `OutputFull` and moves nothing.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn written_bits_read_back() {
+        let mut buf = [0u8; 10];
+        let len: usize = kani::any_where(|&l: &usize| l <= 10);
+        let lead: u32 = kani::any_where(|&n: &u32| n <= 16);
+        let lead_value: u64 = kani::any_where(|&v: &u64| v >> lead == 0);
+        let width: u32 = kani::any_where(|&n: &u32| n <= 64);
+        let value: u64 = kani::any_where(|&v: &u64| width == 64 || v >> width == 0);
+
+        let mut writer = BitWriter::new(&mut buf[..len]);
+        if writer.write_bits(lead_value, lead).is_err() {
+            assert_eq!(writer.bit_len(), 0);
+            return;
+        }
+        match writer.write_bits(value, width) {
+            Ok(()) => assert_eq!(writer.bit_len(), (lead + width) as usize),
+            Err(error) => {
+                assert_eq!(error, ExiError::OutputFull);
+                assert_eq!(writer.bit_len(), lead as usize);
+                return;
+            }
+        }
+        let mut reader = BitReader::new(&buf[..len]);
+        assert_eq!(reader.read_bits(lead), Ok(lead_value));
+        assert_eq!(reader.read_bits(width), Ok(value));
     }
 }
 
